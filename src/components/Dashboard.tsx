@@ -6,7 +6,7 @@ import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES } from "@/lib/categories";
 import type { AuditLog, Budget, Goal, Transaction, TransactionType } from "@/lib/types";
 
-type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria";
+type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta";
 
 export default function Dashboard({ email }: { email: string }) {
   const router = useRouter();
@@ -38,6 +38,11 @@ export default function Dashboard({ email }: { email: string }) {
   const [gTitle, setGTitle] = useState("");
   const [gTarget, setGTarget] = useState("");
   const [gDeadline, setGDeadline] = useState("");
+
+  // Troca de senha (primeiro acesso: quem entra com a senha temporária troca aqui)
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passMsg, setPassMsg] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -167,6 +172,16 @@ export default function Dashboard({ email }: { email: string }) {
     router.push("/login");
   }
 
+  async function changePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPassMsg("");
+    if (newPassword.length < 6) { setPassMsg("A nova senha precisa ter pelo menos 6 caracteres."); return; }
+    if (newPassword !== confirmPassword) { setPassMsg("As senhas não conferem."); return; }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) setPassMsg(error.message);
+    else { setPassMsg("Senha trocada com sucesso."); setNewPassword(""); setConfirmPassword(""); }
+  }
+
   const filtered = monthTx.filter((t) =>
     (filterType === "todos" || t.type === filterType) &&
     (filterCategory === "todas" || t.category === filterCategory)
@@ -187,9 +202,9 @@ export default function Dashboard({ email }: { email: string }) {
       </div>
 
       <nav className="tabs">
-        {(["resumo", "lancamentos", "orcamentos", "metas", "auditoria"] as Tab[]).map((t) => (
+        {(["resumo", "lancamentos", "orcamentos", "metas", "auditoria", "conta"] as Tab[]).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : "Auditoria"}
+            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "auditoria" ? "Auditoria" : "Conta"}
           </button>
         ))}
       </nav>
@@ -331,6 +346,24 @@ export default function Dashboard({ email }: { email: string }) {
             );
           })}
         </>
+      )}
+
+      {tab === "conta" && (
+        <div className="card">
+          <h2>Conta — {email}</h2>
+          <p className="muted">
+            No primeiro acesso, troque a senha temporária por uma senha só sua.
+            Cada usuário só vê os próprios dados.
+          </p>
+          <form onSubmit={changePassword}>
+            <label>Nova senha</label>
+            <input type="password" required minLength={6} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            <label>Confirmar nova senha</label>
+            <input type="password" required minLength={6} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
+            {passMsg && <p>{passMsg}</p>}
+            <div style={{ marginTop: 12 }}><button type="submit">Trocar senha</button></div>
+          </form>
+        </div>
       )}
 
       {tab === "auditoria" && (
