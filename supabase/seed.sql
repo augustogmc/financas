@@ -1,0 +1,11 @@
+-- Seed intencionalmente VAZIO.
+-- O banco começa sem nenhum lançamento, orçamento ou meta — os dados são
+-- do Augusto (e de cada usuário), lançados pelo frontend ou pelo MCP.
+-- Não insira aqui valores financeiros "de exemplo" como se fossem reais.
+--
+-- Se quiser testar com valores fictícios numa conta de teste, faça isso
+-- pela interface (ou pelo MCP) depois do login, e apague-os em seguida.
+-- Exemplos apenas ilustrativos, NÃO executar como seed:
+--   transactions: receita "Salário" R$ 5.000,00, categoria "Salário"
+--   budgets:     categoria "Moradia", limite R$ 1.500,00 no mês 2026-12
+--   goals:       "Reserva de emergência", alvo R$ 10.000,00

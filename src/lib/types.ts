@@ -1,0 +1,55 @@
+export type TransactionType = "receita" | "despesa";
+
+export interface Transaction {
+  id: string;
+  user_id: string;
+  type: TransactionType;
+  description: string;
+  amount: number;
+  category: string;
+  date: string; // YYYY-MM-DD
+  created_at: string;
+}
+
+export interface Budget {
+  id: string;
+  user_id: string;
+  category: string;
+  monthly_limit: number;
+  month: string; // YYYY-MM
+  created_at: string;
+}
+
+export interface Goal {
+  id: string;
+  user_id: string;
+  title: string;
+  target_amount: number;
+  saved_amount: number;
+  deadline: string | null;
+  created_at: string;
+}
+
+export interface MonthData {
+  month: string;
+  transactions: Transaction[];
+  totalReceitas: number;
+  totalDespesas: number;
+  saldoMes: number;
+  saldoAcumulado: number;
+  byCategory: { category: string; total: number }[];
+  budgets: Budget[];
+  goals: Goal[];
+}
+
+export interface AuditLog {
+  id: string;
+  user_id: string;
+  tool: string;
+  entity_type: string;
+  entity_id: string | null;
+  arguments: Record<string, unknown>;
+  status: "success" | "error";
+  error: string | null;
+  created_at: string;
+}
