@@ -767,7 +767,8 @@ export const createHouseholdInvite: Handler = async (auth, body) => {
 /** POST /api/households/accept — entra na casa do convite. */
 export const acceptHouseholdInvite: Handler = async (auth, body) => {
   const { token } = acceptInviteSchema.parse(body ?? {});
-  const { data, error } = await auth.db.rpc("accept_invite", { p_token: token });
+  const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+  const { data, error } = await auth.db.rpc("accept_invite", { p_token_hash: tokenHash });
   if (error) throw new Error(error.message);
   const row = ((data ?? []) as { household_id: string; can_add: boolean }[])[0];
   if (!row) throw new Error("Convite inválido.");
@@ -921,7 +922,8 @@ export async function createTelegramLinkCode(
 export async function getInviteInfo(token: string): Promise<AuditedResult> {
   requireNoServiceRole();
   try {
-    const { data, error } = await anonClient().rpc("get_invite_info", { p_token: token });
+    const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+    const { data, error } = await anonClient().rpc("get_invite_info", { p_token_hash: tokenHash });
     if (error) throw new Error(error.message);
     const row = ((data ?? []) as {
       household_id: string;

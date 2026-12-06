@@ -25,6 +25,9 @@
 -- SEGURANÇA:
 -- - Nada aqui usa service_role. As funções SECURITY DEFINER abaixo só
 --   devolvem o mínimo necessário e têm search_path fixo.
+-- - As funções accept_invite e get_invite_info recebem o HASH SHA-256 do
+--   token (calculado pelo back-end em Node), não o token em claro — o SQL
+--   nunca precisa do token e não depende da extensão pgcrypto.
 -- - telegram_link_codes NUNCA pode ser lido via API direta: RLS ativado
 --   e só política de INSERT próprio (o front grava o código; só a função
 --   consume_link_code lê/apaga). O valor cifrado sem BOT_LINK_SECRET
@@ -34,12 +37,6 @@
 --   BOT_LINK_SECRET, que nunca sai do servidor. O chat_id não é segredo:
 --   qualquer pessoa pode mandar /start no bot e descobrir o próprio.
 
-create extension if not exists "pgcrypto";
-
--- ---------------------------------------------------------------------------
--- households: uma casa = uma conta financeira compartilhada.
--- owner_id é o dono (quem convida e define permissões).
--- ---------------------------------------------------------------------------
 create table if not exists public.households (
   id uuid primary key default gen_random_uuid(),
   owner_id uuid not null references auth.users (id) on delete cascade,
@@ -471,20 +468,20 @@ begin
 end;
 $$;
 
--- Aceita um convite: valida o token (pelo hash), insere o membro e marca
--- o convite como usado. Uso único; expiração e reuso dão erro.
-create or replace function public.accept_invite(p_token text)
+-- Aceita um convite: valida o HASH do token (o back-end calcula o SHA-256
+-- e passa o hash; o token em claro nunca chega ao SQL), insere o membro e
+-- marca o convite como usado. Uso único; expiração e reuso dão erro.
+create or replace function public.accept_invite(p_token_hash text)
 returns table (household_id uuid, can_add boolean)
 language plpgsql security definer
 set search_path = public
 as $$
 declare
   v_invite public.household_invites%rowtype;
-  v_hash text := encode(digest(convert_to(p_token, 'UTF8'), 'sha256'), 'hex');
 begin
   select * into v_invite
   from public.household_invites
-  where token_hash = v_hash;
+  where token_hash = p_token_hash;
   if v_invite.id is null then
     raise exception 'Convite inválido.';
   end if;
@@ -513,9 +510,9 @@ end;
 $$;
 
 -- Dados públicos do convite (para a página /convite/[token] mostrar de
--- quem é a casa antes de aceitar). O token é o segredo: sem ele, nada
--- é revelado.
-create or replace function public.get_invite_info(p_token text)
+-- quem é a casa antes de aceitar). Recebe o HASH do token (calculado pelo
+-- back-end); sem o token original, nada é revelado.
+create or replace function public.get_invite_info(p_token_hash text)
 returns table (
   household_id uuid,
   household_name text,
@@ -537,7 +534,7 @@ as $$
   from public.household_invites i
   join public.households h on h.id = i.household_id
   join public.profiles p on p.id = h.owner_id
-  where i.token_hash = encode(digest(convert_to(p_token, 'UTF8'), 'sha256'), 'hex');
+  where i.token_hash = p_token_hash;
 $$;
 
 grant execute on function public.is_household_member(uuid) to anon, authenticated;
