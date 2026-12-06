@@ -1,0 +1,40 @@
+# Deploy gratuito no Render (plano free) — back-end + MCP do Gerenciamento Financeiro.
+# Os dois serviços dormem após ~15 min sem uso e acordam na próxima chamada
+# (cold start de ~30-60 s). Como o uso é esporádico, as 750 h/mês do plano
+# free cobrem o uso; serviços dormindo não consomem horas.
+# A chave anon do Supabase NÃO vai aqui: ela é preenchida no painel do Render
+# (env var marcada sync: false). Nunca commite SUPABASE_SERVICE_ROLE_KEY.
+services:
+  - type: web
+    name: financas-backend
+    runtime: node
+    rootDir: backend
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SUPABASE_URL
+        value: https://vpcieohpptowdfbdjaxt.supabase.co
+      - key: SUPABASE_ANON_KEY
+        sync: false
+
+  - type: web
+    name: financas-mcp
+    runtime: node
+    rootDir: mcp-server
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SUPABASE_URL
+        value: https://vpcieohpptowdfbdjaxt.supabase.co
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: BACKEND_URL
+        value: https://financas-backend.onrender.com
