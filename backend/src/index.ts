@@ -1,13 +1,16 @@
 /**
- * Backend do Gerenciamento Financeiro — camada entre o MCP e o Supabase.
+ * Backend do Gerenciamento Financeiro — camada entre os clientes e o Supabase.
  *
- * Fluxo aprovado pelo Augusto:
- *   IA -> MCP (POST /mcp, JWT do usuário) -> Backend (este servidor)
+ * Fluxo desde a v1.2 (simplificação aprovada pelo Augusto — MCP fora do
+ * caminho crítico):
+ *   Bot do Telegram / Frontend -> Backend (este servidor, JWT do usuário)
  *        -> Supabase PostgREST (mesmo JWT) -> Postgres com RLS
+ *   O servidor MCP (mcp-server/) continua no repo como ADAPTADOR OPCIONAL
+ *   para clientes de IA compatíveis com o protocolo MCP: ele só chama
+ *   estes mesmos endpoints, repassando o JWT. Nada no caminho crítico
+ *   depende dele.
  *
  * SEGURANÇA:
- * - O MCP NUNCA mais toca as tabelas de dados diretamente. Ele só chama
- *   estes endpoints, repassando o Authorization: Bearer <JWT do usuário>.
  * - O backend valida o JWT com supabase.auth.getUser(token) e, para cada
  *   consulta, cria um cliente Supabase com esse MESMO token. O Postgres
  *   aplica o RLS com auth.uid() = id do usuário. Cada operação filtra
@@ -16,7 +19,8 @@
  *   banco. Se SUPABASE_SERVICE_ROLE_KEY estiver definida, o servidor
  *   recusa iniciar (fail-closed).
  * - O frontend NÃO usa este backend: ele continua falando direto com o
- *   Supabase (anon + JWT). Este backend existe só para as ações do MCP.
+ *   Supabase (anon + JWT). Este backend existe para as ações do bot do
+ *   Telegram (e, opcionalmente, do MCP).
  *
  * AUDITORIA:
  * - Cada chamada autenticada grava UMA linha em public.audit_logs,
@@ -29,6 +33,22 @@
  *   com nome de token/senha/chave antes de gravar.
  * - audit_logs é append-only: a migração 0002 não cria políticas de
  *   update/delete, então nem o dono consegue alterar/apagar o log.
+ *
+ * MEDIÇÃO DE CUSTO DE IA (v1.2):
+ * - POST /api/ai-usage grava UMA linha em public.ai_usage por chamada ao
+ *   Gemini feita em nome do usuário (origem ex.: 'telegram-bot'), com
+ *   modelo, tokens de entrada/saída e custo ESTIMADO em USD. O custo é
+ *   estimado pelo chamador (tokens x preço do modelo); o backend valida
+ *   com zod e soma o que recebe. ai_usage é append-only, igual a
+ *   audit_logs (migração 0003).
+ * - Antes de gravar, o POST recusa com 429 se o custo total do usuário
+ *   no mês corrente já atingiu AI_MONTHLY_CAP_USD (env, padrão 1.00).
+ *   A cota gratuita do Gemini é por projeto, compartilhada por todos os
+ *   usuários — o teto por usuário existe para um usuário não esgotar a
+ *   cota de todo mundo.
+ * - GET /api/ai-usage?month=YYYY-MM devolve os totais do mês do usuário
+ *   (chamadas, tokens_in, tokens_out, cost_usd). Leituras não geram
+ *   linha de auditoria.
  */
 import express, { type NextFunction, type Request, type Response } from "express";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -37,6 +57,10 @@ import { z } from "zod";
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const PORT = Number(process.env.PORT ?? "3002");
+// Teto mensal de custo de IA por usuário, em USD. O chamador (bot)
+// estima o custo de cada chamada ao Gemini; quando o total do mês do
+// usuário já atingiu o teto, POST /api/ai-usage recusa com 429.
+const AI_MONTHLY_CAP_USD = Number(process.env.AI_MONTHLY_CAP_USD ?? "1.00");
 
 if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
   console.error(
@@ -152,6 +176,14 @@ const addGoalSchema = z.object({
 });
 const updateGoalSchema = z.object({ amount: z.number() });
 const uuidParamSchema = z.object({ id: z.string().regex(UUID_RE) });
+const aiUsageSchema = z.object({
+  source: z.string().min(1),
+  model: z.string().min(1),
+  tokens_in: z.number().int().min(0),
+  tokens_out: z.number().int().min(0),
+  cost_usd: z.number().min(0),
+});
+const aiUsageQuerySchema = z.object({ month: z.string().regex(MONTH_RE).optional() });
 
 type Handler = (
   auth: Authed,
@@ -296,13 +328,81 @@ const deleteGoal: Handler = async (auth, req) => {
   return { entityType: "goal", entityId: id, result: { deleted: id } };
 };
 
+// --- Medição de custo de IA ----------------------------------------------
+// Totais de ai_usage do usuário num mês (filtro por created_at, não por
+// coluna de mês — a tabela não tem coluna month).
+function nextMonth(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  const next = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, "0")}`;
+  return next;
+}
+
+async function monthAiUsageTotals(db: SupabaseClient, userId: string, month: string) {
+  const { data, error } = await db.from("ai_usage")
+    .select("tokens_in,tokens_out,cost_usd")
+    .eq("user_id", userId)
+    .gte("created_at", `${month}-01T00:00:00.000Z`)
+    .lt("created_at", `${nextMonth(month)}-01T00:00:00.000Z`);
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as { tokens_in: number; tokens_out: number; cost_usd: number | string }[];
+  return {
+    calls: rows.length,
+    tokens_in: rows.reduce((s, r) => s + Number(r.tokens_in), 0),
+    tokens_out: rows.reduce((s, r) => s + Number(r.tokens_out), 0),
+    cost_usd: rows.reduce((s, r) => s + Number(r.cost_usd), 0),
+  };
+}
+
+// POST /api/ai-usage — grava uma linha de uso de IA do usuário. Antes de
+// gravar, recusa com 429 se o custo total do mês corrente já atingiu o
+// teto AI_MONTHLY_CAP_USD.
+const logAiUsage: Handler = async (auth, req) => {
+  const input = aiUsageSchema.parse(req.body ?? {});
+  const month = currentMonth();
+  const totals = await monthAiUsageTotals(auth.db, auth.userId, month);
+  if (totals.cost_usd >= AI_MONTHLY_CAP_USD) {
+    throw Object.assign(
+      new Error(`Teto mensal de custo de IA atingido (US$ ${AI_MONTHLY_CAP_USD.toFixed(2)} no mês ${month}).`),
+      { status: 429 }
+    );
+  }
+  const { data, error } = await auth.db.from("ai_usage")
+    .insert({ user_id: auth.userId, ...input }).select().single();
+  if (error) throw new Error(error.message);
+  return { entityType: "ai_usage", entityId: (data as { id: string }).id, result: data };
+};
+
 // --- HTTP -----------------------------------------------------------------
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "financas-backend", version: "1.1.0", audit: "audit_logs" });
+  res.json({ ok: true, service: "financas-backend", version: "1.2.0", audit: "audit_logs", aiUsage: "ai_usage" });
 });
+
+// GET /api/ai-usage?month=YYYY-MM — totais de uso de IA do usuário no mês.
+// Leitura autenticada; não gera linha de auditoria.
+app.get("/api/ai-usage", async (req, res) => {
+  let auth: Authed;
+  try {
+    auth = await authenticate(req);
+  } catch (err) {
+    const status = (err as { status?: number }).status ?? 401;
+    res.status(status).json({ error: (err as Error).message });
+    return;
+  }
+  try {
+    const { month } = aiUsageQuerySchema.parse(req.query ?? {});
+    const m = month ?? currentMonth();
+    const totals = await monthAiUsageTotals(auth.db, auth.userId, m);
+    res.json({ month: m, ...totals, cap_usd: AI_MONTHLY_CAP_USD });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Erro interno.";
+    res.status(400).json({ error: message });
+  }
+});
+
+app.post("/api/ai-usage", audited("ai_usage_log", logAiUsage));
 
 app.post("/api/month-data", audited("get_month_data", getMonthData));
 app.post("/api/transactions", audited("add_transaction", addTransaction));
@@ -320,5 +420,6 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 
 app.listen(PORT, () => {
   console.log(`financas-backend ouvindo em http://localhost:${PORT}`);
-  console.log("Origem das chamadas: somente o servidor MCP. Auth: Bearer <JWT do usuário>. Sem service_role.");
+  console.log("Origem das chamadas: bot do Telegram e, opcionalmente, o servidor MCP. Auth: Bearer <JWT do usuário>. Sem service_role.");
+  console.log(`Teto mensal de custo de IA por usuário: US$ ${AI_MONTHLY_CAP_USD.toFixed(2)} (AI_MONTHLY_CAP_USD).`);
 });

@@ -1,0 +1,25 @@
+// Categorias do app — CÓPIA de src/lib/categories.ts (o bot é um serviço
+// separado e não importa o frontend). Se as listas mudarem no app,
+// atualize aqui também: o Gemini só pode devolver uma destas.
+export const DEFAULT_CATEGORIES = [
+  "Moradia",
+  "Alimentação",
+  "Mercado",
+  "Transporte",
+  "Saúde",
+  "Lazer",
+  "Educação",
+  "Assinaturas",
+  "Contas",
+  "Outros",
+] as const;
+
+export const INCOME_CATEGORIES = ["Salário", "Freelance", "Vendas", "Outros"] as const;
+
+export type ExpenseCategory = (typeof DEFAULT_CATEGORIES)[number];
+export type IncomeCategory = (typeof INCOME_CATEGORIES)[number];
+
+export function isValidCategory(type: "receita" | "despesa", category: string): boolean {
+  const list: readonly string[] = type === "receita" ? INCOME_CATEGORIES : DEFAULT_CATEGORIES;
+  return list.includes(category);
+}

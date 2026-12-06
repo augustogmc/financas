@@ -1,9 +1,18 @@
-# Deploy gratuito no Render (plano free) — back-end + MCP do Gerenciamento Financeiro.
-# Os dois serviços dormem após ~15 min sem uso e acordam na próxima chamada
+# Deploy gratuito no Render (plano free) — back-end do Gerenciamento Financeiro.
+# Desde a v1.2 o MCP NÃO é mais hospedado por padrão: ele é só um adaptador
+# opcional (mcp-server/) e nada no caminho crítico depende dele. O fluxo é
+# Bot do Telegram -> back-end -> Supabase.
+# O bot do Telegram NÃO está aqui de propósito: a hospedagem dele ainda
+# não foi decidida e ele valida local primeiro.
+# O serviço dorme após ~15 min sem uso e acorda na próxima chamada
 # (cold start de ~30-60 s). Como o uso é esporádico, as 750 h/mês do plano
 # free cobrem o uso; serviços dormindo não consomem horas.
 # A chave anon do Supabase NÃO vai aqui: ela é preenchida no painel do Render
 # (env var marcada sync: false). Nunca commite SUPABASE_SERVICE_ROLE_KEY.
+# ATENÇÃO: o Render exige cadastrar um cartão de crédito para verificar a
+# identidade antes de criar qualquer serviço, mesmo no plano free — o
+# Augusto já decidiu que não quer cadastrar cartão, então este deploy está
+# parado até outra decisão de hospedagem.
 services:
   - type: web
     name: financas-backend
@@ -20,21 +29,5 @@ services:
         value: https://vpcieohpptowdfbdjaxt.supabase.co
       - key: SUPABASE_ANON_KEY
         sync: false
-
-  - type: web
-    name: financas-mcp
-    runtime: node
-    rootDir: mcp-server
-    buildCommand: npm install && npm run build
-    startCommand: npm start
-    plan: free
-    healthCheckPath: /health
-    envVars:
-      - key: NODE_VERSION
-        value: "22"
-      - key: SUPABASE_URL
-        value: https://vpcieohpptowdfbdjaxt.supabase.co
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: BACKEND_URL
-        value: https://financas-backend.onrender.com
+      - key: AI_MONTHLY_CAP_USD
+        value: "1.00"

@@ -8,6 +8,10 @@ out/
 .DS_Store
 mcp-server/node_modules/
 mcp-server/dist/
+backend/dist/
+telegram-bot/dist/
+telegram-bot/data/
+.env.link
 
 # build info
 tsconfig.tsbuildinfo

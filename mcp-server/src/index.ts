@@ -1,7 +1,12 @@
 /**
  * Servidor MCP do Gerenciamento Financeiro — Streamable HTTP.
  *
- * Fluxo aprovado pelo Augusto (v1.1):
+ * ADAPTADOR OPCIONAL desde a v1.2: o MCP está fora do caminho crítico.
+ * O bot do Telegram e o frontend usam o back-end direto; este servidor
+ * existe só para clientes de IA compatíveis com o protocolo MCP
+ * (ex.: Claude Desktop) plugarem sem integração customizada.
+ *
+ * Fluxo quando usado (v1.1, mantido):
  *   IA -> MCP (POST /mcp, JWT do usuário) -> Backend (HTTP, mesmo JWT)
  *        -> Supabase PostgREST (mesmo JWT) -> Postgres com RLS
  *

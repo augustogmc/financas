@@ -1,21 +1,22 @@
-# Gerenciamento Financeiro — Vercel + Supabase + MCP
+# Gerenciamento Financeiro — Vercel + Supabase + Bot do Telegram
 
 Sistema pessoal de finanças em português (pt-BR) e em reais (BRL), pronto para
 hospedar fora do Muse: frontend no **Vercel**, dados no **Supabase** (Postgres
-com RLS), acesso de IAs **somente pelo servidor MCP** — nunca direto no
-Supabase — e, desde a v1.1, **o MCP só fala com o backend, nunca direto no
-banco. Toda ação do MCP é auditável.**
+com RLS), e um **bot do Telegram** que entende gastos por texto, foto ou voz
+com o Gemini e salva pelo **back-end** — nunca direto no Supabase. Desde a
+v1.2, **o MCP está fora do caminho crítico**: ele continua no repo como
+adaptador opcional para clientes de IA compatíveis com o protocolo, e
+**toda ação do bot é auditável** (tabela `audit_logs`).
 
-> **Regra de segurança deste projeto:** a IA cliente nunca recebe a chave
-> `service_role`, a senha do Postgres ou acesso direto ao banco. Ela só chama
-> as ferramentas do MCP, com o JWT do usuário logado. O MCP valida o JWT e
-> repassa o MESMO JWT ao backend. O backend valida o JWT de novo, valida os
-> dados, consulta o Supabase **com esse mesmo JWT** (então o RLS
-> `auth.uid() = user_id` isola cada usuário) e grava uma linha de auditoria
-> por chamada — inclusive quando a operação falha. Usuários diferentes, cada
-> um com seu login, nunca veem os dados uns dos outros.
+> **Regra de segurança deste projeto:** nenhum cliente de IA recebe a chave
+> `service_role`, a senha do Postgres ou acesso direto ao banco. O bot e o
+> MCP chamam o back-end com o JWT do usuário logado. O backend valida o JWT
+> de novo, valida os dados, consulta o Supabase **com esse mesmo JWT** (então
+> o RLS `auth.uid() = user_id` isola cada usuário) e grava uma linha de
+> auditoria por chamada — inclusive quando a operação falha. Usuários
+> diferentes, cada um com seu login, nunca veem os dados uns dos outros.
 
-## Arquitetura (texto) — v1.1
+## Arquitetura (texto) — v1.2
 
 ```
 Usuário (navegador)
@@ -24,21 +25,26 @@ Usuário (navegador)
         └─> Supabase PostgREST (chave anon + JWT do usuário)
               └─> Postgres com RLS: auth.uid() = user_id em todas as tabelas
               (o frontend NÃO passa pelo backend e NÃO gera auditoria;
-               a auditoria cobre só ações via MCP)
+               a auditoria cobre só ações via back-end)
 
-IA cliente (Claude Desktop, outro agente, etc.)
-  └─> Servidor MCP (Streamable HTTP, POST /mcp)
-        │  Header obrigatório: Authorization: Bearer <JWT do usuário>
-        │  O MCP valida o JWT e repassa o MESMO JWT ao backend
-        └─> Backend (Express, POST/PATCH/DELETE /api/...)
+Usuário (Telegram)
+  └─> Bot do Telegram (texto / foto / voz)
+        ├─> Gemini (extrai o gasto como JSON; custo medido em ai_usage)
+        ├─> Confirmação com botões inline (só salva após Confirmar)
+        └─> Backend (Express, POST /api/transactions, JWT do usuário)
               │  Valida o JWT de novo, valida os dados (zod),
               │  grava UMA linha em audit_logs por chamada (sucesso ou erro)
               └─> Supabase PostgREST (chave anon + JWT do usuário)
                     └─> Postgres com RLS: auth.uid() = user_id em todas as tabelas
 
-A IA NÃO tem: service_role, senha do Postgres, URL interna do banco,
-acesso ao Dashboard do Supabase, nem acesso direto ao backend
-(só o MCP chama o backend, sempre com o JWT do usuário).
+IA cliente compatível com MCP (Claude Desktop, etc.) — OPCIONAL
+  └─> Servidor MCP (Streamable HTTP, POST /mcp)
+        │  Header obrigatório: Authorization: Bearer <JWT do usuário>
+        │  O MCP valida o JWT e repassa o MESMO JWT ao backend
+        └─> Backend (mesmos endpoints acima)
+
+Nenhum cliente tem: service_role, senha do Postgres, URL interna do banco,
+acesso ao Dashboard do Supabase, nem acesso direto às tabelas.
 ```
 
 ### O que cada parte faz
@@ -46,9 +52,10 @@ acesso ao Dashboard do Supabase, nem acesso direto ao backend
 | Parte | Onde roda | O que faz |
 | --- | --- | --- |
 | Frontend (`src/`, Next.js App Router + TypeScript) | Vercel | Resumo, Lançamentos, Orçamentos, Metas, Auditoria (leitura); login Supabase Auth |
-| Banco (`supabase/migrations/0001_init.sql`, `0002_audit.sql`) | Supabase | `profiles`, `transactions`, `budgets`, `goals` e `audit_logs`, com RLS |
-| Backend (`backend/`, TypeScript + Express) | Railway / Fly.io / Render / VPS | Valida JWT e dados, executa as operações no Supabase com o JWT do usuário, grava auditoria |
-| MCP (`mcp-server/`, TypeScript) | Railway / Fly.io / Render / VPS (mesmo host do backend ou separado) | 8 ferramentas MCP, autenticadas por JWT; só chama o backend |
+| Banco (`supabase/migrations/0001_init.sql`, `0002_audit.sql`, `0003_ai_usage.sql`) | Supabase | `profiles`, `transactions`, `budgets`, `goals`, `audit_logs` e `ai_usage`, com RLS |
+| Backend (`backend/`, TypeScript + Express) | Railway / Fly.io / Render / VPS | Valida JWT e dados, executa as operações no Supabase com o JWT do usuário, grava auditoria e medição de custo de IA |
+| Bot do Telegram (`telegram-bot/`, TypeScript) | Local (validação) / host a decidir | Entende gastos por texto, foto ou voz (Gemini), pede confirmação e salva pelo backend |
+| MCP (`mcp-server/`, TypeScript) — opcional | Não hospedado por padrão | 8 ferramentas MCP, autenticadas por JWT; só chama o backend |
 
 ### Funcionalidades (iguais às do artefato original)
 
@@ -61,8 +68,9 @@ acesso ao Dashboard do Supabase, nem acesso direto ao backend
 - **Metas de economia:** criar metas com valor alvo e prazo opcional, guardar
   ou retirar valores e acompanhar o progresso (a retirada nunca deixa o
   guardado abaixo de zero).
-- **Auditoria:** aba no painel listando as ações feitas via MCP (data/hora,
-  ferramenta, entidade e status ok/erro), do mais recente ao mais antigo.
+- **Auditoria:** aba no painel listando as ações feitas via back-end (bot
+  do Telegram e, opcionalmente, MCP) — data/hora, ferramenta, entidade e
+  status ok/erro, do mais recente ao mais antigo.
   Só o próprio usuário vê as suas linhas (RLS). O log é append-only: não
   pode ser alterado nem apagado, nem pelo dono.
 
@@ -84,12 +92,19 @@ financas-vercel-supabase-mcp/
 ├── supabase/
 │   ├── migrations/0001_init.sql                     # tabelas + RLS + trigger de profiles
 │   ├── migrations/0002_audit.sql                    # audit_logs + RLS (append-only)
+│   ├── migrations/0003_ai_usage.sql                 # ai_usage + RLS (append-only)
 │   └── seed.sql                                     # vazio, de propósito
 ├── backend/
 │   ├── package.json / tsconfig.json / Dockerfile / .env.example
-│   └── src/index.ts                                 # API interna do MCP + auditoria
-└── mcp-server/
-    ├── package.json / tsconfig.json / Dockerfile / .env.example
+│   └── src/index.ts                                 # API do bot (e do MCP opcional) + auditoria + medição de IA
+├── telegram-bot/
+│   ├── package.json / tsconfig.json / Dockerfile / .env.example / README.md
+│   ├── src/index.ts                                 # bot (polling ou webhook)
+│   ├── src/link.ts                                  # vínculo: login e refresh token cifrado
+│   ├── src/parse.ts / pricing.ts / linkCrypto.ts / usage.ts
+│   └── tests/parse.test.ts                          # parse/confirmação sem Gemini
+└── mcp-server/                                      # ADAPTADOR OPCIONAL (v1.2)
+    ├── package.json / tsconfig.json / Dockerfile / .env.example / README.md
     └── src/index.ts                                 # servidor MCP Streamable HTTP (chama o backend)
 ```
 
@@ -128,10 +143,12 @@ Regras:
    prefira deixá-la ativada.
 3. Vá em **SQL Editor > New query**, cole o conteúdo de
    `supabase/migrations/0001_init.sql` e rode; depois cole o de
-   `supabase/migrations/0002_audit.sql` e rode. A primeira cria as tabelas
+   `supabase/migrations/0002_audit.sql` e rode; depois o de
+   `supabase/migrations/0003_ai_usage.sql` e rode. A primeira cria as tabelas
    de dados, ativa o RLS, cria as políticas `auth.uid() = user_id` e a
    trigger que cria o `profiles` de cada usuário no cadastro. A segunda
-   cria `audit_logs` com RLS append-only.
+   cria `audit_logs` com RLS append-only. A terceira cria `ai_usage`
+   (medição de custo de IA por usuário) com RLS append-only.
    - Alternativa com CLI: `supabase link --project-ref SEU-PROJETO` e
      `supabase db push` (os arquivos já estão em `supabase/migrations/`).
 4. Copie em **Settings > API**: a **Project URL** e a **anon public key**.
@@ -159,12 +176,12 @@ Regras:
 > a chave anon + o JWT do usuário. O isolamento é do RLS, não de esconder
 > a chave anon (ela é pública por desenho do Supabase).
 
-## 3. Deploy do backend e do servidor MCP
+## 3. Deploy do backend (e do servidor MCP, opcional)
 
-Os dois são servidores HTTP longos e **não** rodam na Vercel junto com o
-frontend. Hospede-os num serviço de containers ou Node, por exemplo
-Railway, Fly.io, Render ou uma VPS — no mesmo host (portas diferentes) ou
-em hosts separados. O MCP só fala com o backend pela variável `BACKEND_URL`.
+O backend é um servidor HTTP longo e **não** roda na Vercel junto com o
+frontend. Hospede-o num serviço de containers ou Node, por exemplo
+Railway, Fly.io, Render ou uma VPS. O bot do Telegram chama o backend
+pela variável `BACKEND_URL`; o MCP (opcional) também.
 
 ### Backend (porta padrão 3002)
 
@@ -193,10 +210,15 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://seu-backend.exemplo.com/health
-# {"ok":true,"service":"financas-backend","version":"1.1.0","audit":"audit_logs"}
+# {"ok":true,"service":"financas-backend","version":"1.2.0","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
-### MCP (porta padrão 3001)
+### MCP (porta padrão 3001) — adaptador opcional desde a v1.2
+
+O MCP não é hospedado por padrão e nada no caminho crítico depende
+dele. Só suba se quiser plugar um cliente de IA compatível com o
+protocolo (ex.: Claude Desktop). O `render.yaml` não define o serviço
+de MCP.
 
 ```bash
 cd mcp-server
@@ -227,14 +249,79 @@ curl https://seu-mcp.exemplo.com/health
 # {"ok":true,"service":"financas-mcp","version":"1.1.0","protocol":"2025-06-18","backend":"https://seu-backend.exemplo.com"}
 ```
 
-> **Importante:** o backend só deve ser chamado pelo MCP. Não publique a
-> URL do backend no frontend nem a entregue a uma IA — a IA só recebe a
-> URL do MCP. Se o backend ficar público, qualquer pessoa com um JWT
-> válido poderia chamá-lo direto (ainda assim protegida pelo RLS e pela
-> auditoria, mas fora do desenho aprovado). Prefira deixá-lo numa rede
-> privada / só acessível pelo host do MCP.
+> **Importante:** o backend só deve ser chamado pelo bot do Telegram e,
+> opcionalmente, pelo MCP. Não publique a URL do backend no frontend nem
+> a entregue a uma IA — um cliente de IA só recebe a URL do MCP. Se o
+> backend ficar público, qualquer pessoa com um JWT válido poderia
+> chamá-lo direto (ainda assim protegida pelo RLS e pela auditoria, mas
+> fora do desenho aprovado). Prefira deixá-lo numa rede privada / só
+> acessível pelo host do bot (e do MCP, se houver).
 
-## 4. Como uma IA se conecta ao MCP
+## 4. Bot do Telegram e custo de IA por usuário (v1.2)
+
+O bot (`telegram-bot/`, detalhes e setup no `telegram-bot/README.md`)
+entende gastos por texto, foto ou voz com o Gemini, mostra o que
+entendeu e só salva depois da confirmação nos botões inline. Ele chama
+o back-end direto (`POST /api/transactions`, com o JWT do usuário) —
+o MCP não está no caminho.
+
+### Medição de custo
+
+Cada chamada ao Gemini gera uma linha em `public.ai_usage` (migração
+`0003_ai_usage.sql`): `source` (ex.: `telegram-bot`), `model`,
+`tokens_in`, `tokens_out`, `cost_usd` (estimado) e `created_at`.
+A tabela é append-only com RLS próprio, igual a `audit_logs`:
+só o próprio usuário vê e insere as suas linhas.
+
+Freios, nesta ordem:
+
+1. **Limite diário** (`AI_DAILY_LIMIT`, padrão 20/dia por usuário),
+   contado pelo bot em arquivo local.
+2. **Teto mensal** (`AI_MONTHLY_CAP_USD`, padrão US$ 1,00): antes de
+   chamar o Gemini, o bot consulta `GET /api/ai-usage` do mês e recusa
+   se o teto foi atingido. O back-end impõe o mesmo teto em
+   `POST /api/ai-usage` (429) — é o teto que vale de verdade.
+3. A cota gratuita do Gemini é **por projeto**, compartilhada por todos
+   os usuários — sem teto por usuário, um usuário pesado esgota a cota
+   de todo mundo.
+
+Consulte o uso: `/uso` no bot, ou `GET /api/ai-usage?month=YYYY-MM`
+no back-end com o JWT do usuário. Resposta:
+
+```json
+{"month":"2026-12","calls":12,"tokens_in":18400,"tokens_out":900,"cost_usd":0.0078,"cap_usd":1}
+```
+
+Para saber o custo por usuário no SQL:
+
+```sql
+select user_id, sum(cost_usd) as custo_usd, count(*) as chamadas
+from public.ai_usage
+where created_at >= date_trunc('month', now())
+group by user_id;
+```
+
+> O custo é uma **estimativa** com os preços de referência de
+> `telegram-bot/src/pricing.ts`. Confira modelo e preço no Google AI
+> Studio antes de confiar no valor — preço e modelo mudam, e a cota
+> gratuita varia por projeto.
+
+### Endpoints do backend (quem chama)
+
+| Método e rota | Quem chama | O que faz |
+| --- | --- | --- |
+| `POST /api/month-data` | MCP (`get_month_data`) | Dados do mês |
+| `POST /api/transactions` | Bot do Telegram, MCP (`add_transaction`) | Cria lançamento |
+| `DELETE /api/transactions/:id` | MCP (`delete_transaction`) | Apaga lançamento |
+| `POST /api/budgets` | MCP (`set_budget`) | Define/atualiza limite |
+| `DELETE /api/budgets/:id` | MCP (`delete_budget`) | Remove limite |
+| `POST /api/goals` | MCP (`add_goal`) | Cria meta |
+| `PATCH /api/goals/:id` | MCP (`update_goal`) | Aporte/retirada na meta |
+| `DELETE /api/goals/:id` | MCP (`delete_goal`) | Apaga meta |
+| `POST /api/ai-usage` | Bot do Telegram | Registra uso de IA (recusa 429 se o teto mensal foi atingido) |
+| `GET /api/ai-usage?month=YYYY-MM` | Bot do Telegram | Totais de uso de IA do usuário no mês |
+
+## 5. Como uma IA se conecta ao MCP (opcional, desde a v1.2)
 
 O servidor fala **MCP Streamable HTTP** (protocolo `2025-06-18`, com
 compatibilidade `2025-03-26`), endpoint único: `POST /mcp`.
@@ -293,33 +380,22 @@ compatibilidade `2025-03-26`), endpoint único: `POST /mcp`.
 | `delete_goal` | Apaga uma meta | `id` (UUID) |
 
 Cada chamada dessas gera uma linha em `audit_logs` (ver seção Auditoria).
+Os endpoints do backend estão listados na seção 4.
 
-### Endpoints do backend (só o MCP chama)
+## 6. RLS e auditoria — como foi desenhado e como verificar
 
-| Método e rota | Ferramenta MCP | O que faz |
-| --- | --- | --- |
-| `POST /api/month-data` | `get_month_data` | Dados do mês |
-| `POST /api/transactions` | `add_transaction` | Cria lançamento |
-| `DELETE /api/transactions/:id` | `delete_transaction` | Apaga lançamento |
-| `POST /api/budgets` | `set_budget` | Define/atualiza limite |
-| `DELETE /api/budgets/:id` | `delete_budget` | Remove limite |
-| `POST /api/goals` | `add_goal` | Cria meta |
-| `PATCH /api/goals/:id` | `update_goal` | Aporte/retirada na meta |
-| `DELETE /api/goals/:id` | `delete_goal` | Apaga meta |
-
-## 5. RLS e auditoria — como foi desenhado e como verificar
-
-Desenho (em `supabase/migrations/0001_init.sql` e `0002_audit.sql`):
+Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql` e
+`0003_ai_usage.sql`):
 
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` em `profiles`,
-  `transactions`, `budgets`, `goals` e `audit_logs`.
+  `transactions`, `budgets`, `goals`, `audit_logs` e `ai_usage`.
 - Políticas `SELECT / INSERT / UPDATE / DELETE` com
   `auth.uid() = user_id` (e `auth.uid() = id` em `profiles`).
-- Em `audit_logs`, só `SELECT` e `INSERT` próprios — sem update/delete,
-  para o log ser imutável.
+- Em `audit_logs` e `ai_usage`, só `SELECT` e `INSERT` próprios — sem
+  update/delete, para o log e a medição serem imutáveis.
 - Sem política, o Postgres nega tudo — inclusive para a chave anon sem JWT.
-- Frontend, backend e MCP usam **só a anon key + JWT do usuário**; nada usa
-  `service_role`, então nada consegue contornar o RLS por acidente.
+- Frontend, backend, bot e MCP usam **só a anon key + JWT do usuário**;
+  nada usa `service_role`, então nada consegue contornar o RLS por acidente.
 
 ### Verificação que você deve fazer após o deploy
 
@@ -338,18 +414,23 @@ Desenho (em `supabase/migrations/0001_init.sql` e `0002_audit.sql`):
 5. **Service role ausente:** procure `SERVICE_ROLE` em todo o projeto
    (`grep -r SERVICE_ROLE . --exclude-dir=node_modules`) — só deve
    aparecer em comentários e na documentação dizendo para **não** usar.
-6. **Auditoria:** faça uma ação via MCP (ex.: `add_transaction` com o JWT
-   de A). Depois, com A logado no frontend, abra a aba **Auditoria**: deve
-   aparecer uma linha `add_transaction`, `transaction`, status `ok`, com a
-   data/hora da chamada. Entre com B: essa linha **não** pode aparecer na
+6. **Auditoria:** faça uma ação via bot do Telegram (envie um gasto e
+   confirme) ou via MCP (ex.: `add_transaction` com o JWT de A). Depois,
+   com A logado no frontend, abra a aba **Auditoria**: deve aparecer uma
+   linha `add_transaction`, `transaction`, status `ok`, com a data/hora
+   da chamada. Entre com B: essa linha **não** pode aparecer na
    Auditoria de B. No SQL Editor, tente `delete from audit_logs;` como
    usuário comum — deve ser negado (sem política de delete).
+7. **Custo de IA:** após uma leitura do bot, `GET /api/ai-usage` com o
+   JWT de A deve mostrar 1 chamada e custo > 0; com o JWT de B, as
+   chamadas devem ser 0. No SQL Editor, tente `delete from ai_usage;`
+   como usuário comum — deve ser negado (sem política de delete).
 
-> O RLS e a auditoria não foram testados contra um projeto Supabase real
-> neste ambiente (não havia credenciais do Augusto aqui, e nenhuma foi
-> pedida). As migrações foram escritas seguindo a documentação do Supabase
-> e revisadas; rode os 6 passos acima no seu projeto antes de colocar
-> dados reais.
+> O RLS, a auditoria e a medição de IA não foram testados contra um
+> projeto Supabase real neste ambiente (não havia credenciais do Augusto
+> aqui, e nenhuma foi pedida). As migrações foram escritas seguindo a
+> documentação do Supabase e revisadas; rode os passos acima no seu
+> projeto antes de colocar dados reais.
 
 ## Variáveis de ambiente (resumo)
 
@@ -358,10 +439,18 @@ Desenho (em `supabase/migrations/0001_init.sql` e `0002_audit.sql`):
 | `NEXT_PUBLIC_SUPABASE_URL` | Vercel (frontend) | `https://SEU-PROJETO.supabase.co` |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Vercel (frontend) | chave **anon** do Supabase |
 | `NEXT_PUBLIC_MCP_URL` | Vercel (frontend, opcional) | `https://seu-mcp.exemplo.com/mcp` |
-| `SUPABASE_URL` | Backend e servidor MCP | `https://SEU-PROJETO.supabase.co` |
-| `SUPABASE_ANON_KEY` | Backend e servidor MCP | chave **anon** do Supabase |
-| `BACKEND_URL` | Servidor MCP | URL do backend, ex.: `https://seu-backend.exemplo.com` (sem barra no final) |
-| `PORT` | Backend / servidor MCP | `3002` (backend) / `3001` (MCP) |
+| `SUPABASE_URL` | Backend, bot e servidor MCP | `https://SEU-PROJETO.supabase.co` |
+| `SUPABASE_ANON_KEY` | Backend, bot e servidor MCP | chave **anon** do Supabase |
+| `BACKEND_URL` | Bot e servidor MCP | URL do backend, ex.: `https://seu-backend.exemplo.com` (sem barra no final) |
+| `AI_MONTHLY_CAP_USD` | Backend e bot | Teto mensal de custo de IA por usuário, em USD (padrão 1.00) |
+| `TELEGRAM_BOT_TOKEN` | Bot | Token do @BotFather |
+| `TELEGRAM_CHAT_ID` | Bot | Chat autorizado (só ele é atendido) |
+| `GEMINI_API_KEY` | Bot | Chave do Google AI Studio (plano gratuito) |
+| `GEMINI_MODEL` | Bot | Modelo, padrão `gemini-2.5-flash` |
+| `BOT_LINK_SECRET` | Bot | Segredo para cifrar o refresh token do vínculo |
+| `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` | Bot | Refresh token cifrado, gerado por `npm run link` |
+| `AI_DAILY_LIMIT` | Bot | Limite diário de leituras de IA por usuário (padrão 20) |
+| `PORT` | Backend / bot / servidor MCP | `3002` (backend) / `8443` (bot, só webhook) / `3001` (MCP) |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Ninguém** | **Não definir em lugar nenhum** |
 
 ## Desenvolvimento local
@@ -382,7 +471,17 @@ npm run dev                  # tsx watch, http://localhost:3002
 npm run typecheck
 npm run build && npm start
 
-# MCP (porta 3001; precisa do backend rodando)
+# Bot do Telegram (porta de webhook 8443, polling por padrão)
+cd ../telegram-bot
+npm install
+cp .env.example .env         # preencha token do bot, chave do Gemini, etc.
+npm run link                 # vínculo: login no app e refresh token cifrado
+npm run test                 # parse/confirmação sem Gemini
+npm run dev                  # polling, http://localhost:3002 é o back-end
+npm run typecheck
+npm run build && npm start
+
+# MCP (porta 3001; precisa do backend rodando) — OPCIONAL desde a v1.2
 cd ../mcp-server
 npm install
 cp .env.example .env         # preencha SUPABASE_URL, SUPABASE_ANON_KEY e BACKEND_URL
@@ -391,14 +490,22 @@ npm run typecheck
 npm run build && npm start
 ```
 
-Ordem local: Supabase (nuvem) → backend (`:3002`) → MCP (`:3001`) → frontend (`:3000`).
+Ordem local: Supabase (nuvem) → backend (`:3002`) → bot (polling) →
+frontend (`:3000`). O MCP (`:3001`) só entra se for usar um cliente MCP.
 
 ## O que ainda falta do lado do Augusto
 
-- Criar o projeto no Supabase e rodar as migrações `0001` e `0002` (seção 1).
-- Criar o repositório Git e o projeto na Vercel com as variáveis (seção 2).
-- Hospedar o backend e o MCP (Railway/Fly.io/Render/VPS) com as variáveis
-  (seção 3) — o backend precisa estar acessível pelo MCP.
-- Rodar a verificação de RLS e auditoria da seção 5 antes de lançar dados reais.
+- Rodar a migração `0003_ai_usage.sql` no Supabase real (projeto
+  `financas`) — as migrações `0001` e `0002` já foram aplicadas, e o
+  frontend já está na Vercel.
+- Criar o bot no `@BotFather`, gerar a chave do Gemini no AI Studio e
+  vincular o Telegram com `npm run link` (ver `telegram-bot/README.md`).
+- Validar local: bot + back-end contra o Supabase real, e rodar a
+  verificação de RLS, auditoria e custo de IA da seção 6 antes de lançar
+  dados reais.
+- Decidir a hospedagem do back-end + bot (Railway/Fly.io/Render/VPS).
+  O Render exige cartão de crédito para verificar a identidade mesmo no
+  plano free, e o Augusto já decidiu que não quer cadastrar cartão —
+  o `render.yaml` só define o back-end, sem MCP e sem bot.
 
 Nenhuma credencial real está neste repositório — só placeholders.
