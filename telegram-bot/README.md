@@ -6,10 +6,15 @@ caminho: o bot chama `POST /api/transactions` no back-end direto.
 
 ## Dois modos — mesmo fluxo
 
-| Modo | Onde | Como recebe | Rascunho aguardando confirmação | Freio diário |
-| --- | --- | --- | --- | --- |
-| **Webhook (padrão, v1.3)** | Vercel Functions (`src/app/api/telegram/webhook`) | `POST /api/telegram/webhook` do Telegram | Tabela `telegram_pending` (migração 0004), expira em 30 min | Linhas de `ai_usage` criadas hoje |
-| **Polling (local)** | `telegram-bot/` na sua máquina | Polling na Bot API | Memória (Map) | Arquivo `data/daily-usage.json` |
+| Modo | Onde | Como recebe | Rascunho aguardando confirmação | Freio diário | Vínculo |
+| --- | --- | --- | --- | --- | --- |
+| **Webhook (padrão, v1.3)** | Vercel Functions (`src/app/api/telegram/webhook`) | `POST /api/telegram/webhook` do Telegram | Tabela `telegram_pending` (migração 0004), expira em 30 min | Linhas de `ai_usage` criadas hoje | Por chat, no banco (`telegram_links`, via `/vincular`, v1.4) |
+| **Polling (local)** | `telegram-bot/` na sua máquina | Polling na Bot API | Memória (Map) | Arquivo `data/daily-usage.json` | Por env, um usuário só (`TELEGRAM_LINKED_REFRESH_TOKEN_ENC`, legado) |
+
+> Desde a v1.4, o modo polling é **single-user legado**: serve para validar
+> local com uma conta só. O modo webhook é multiusuário — cada chat vincula
+> a própria conta pelo app (Conta > Vincular Telegram, depois `/vincular
+> CÓDIGO` no bot). Não use o polling para atender mais de uma pessoa.
 
 A lógica é a mesma nos dois modos (mesmo prompt do Gemini, mesmas
 categorias, mesma confirmação com botões, mesmo registro de uso).
@@ -32,7 +37,8 @@ Você no Telegram (texto / foto da nota / voz)
 - **Data:** se o Gemini não informar, usa hoje (America/Sao_Paulo).
 - **Sem valor:** o bot responde pedindo para reenviar com o valor —
   nunca salva um lançamento sem valor.
-- **Comandos:** `/start`, `/ajuda`, `/uso` (uso de IA no mês).
+- **Comandos:** `/start`, `/ajuda`, `/uso` (uso de IA no mês) e
+  `/vincular CÓDIGO` (só no webhook: vincula o chat à conta do app).
 
 ## Custo de IA por usuário
 
@@ -76,7 +82,12 @@ Pré-requisitos:
   Vercel — este passo só vale para validar local.)
 - **Vínculo com o usuário do app** (abaixo).
 
-### Vínculo (uma vez)
+### Vínculo (uma vez, só para o polling local)
+
+> No webhook (padrão), NÃO use este vínculo: cada pessoa vincula pelo
+> app (Conta > Vincular Telegram) e manda `/vincular CÓDIGO` no bot.
+> O `npm run link` abaixo só vale para o bot de polling local, que é
+> single-user.
 
 ```bash
 npm run link
@@ -122,12 +133,16 @@ O padrão é o webhook serverless na Vercel — sem serviço dedicado e sem
 dormir. Passos (detalhes no `README.md` principal, seção 3):
 1. Configure as envs do bot na Vercel (Production), incluindo
    `TELEGRAM_WEBHOOK_SECRET` (segredo longo, inventado por você) e
-   `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` (gerado pelo `npm run link`).
+   `BOT_LINK_SECRET` (cifra dos vínculos). As envs legadas
+   `TELEGRAM_CHAT_ID` e `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` não são
+   mais usadas desde a v1.4.
 2. Faça o deploy (push para o `main` redeploya sozinho).
 3. Registre o webhook com `setWebhook` para
    `https://financas-xi-beryl.vercel.app/api/telegram/webhook`, com o
    mesmo `secret_token`. Sem o segredo certo, o webhook recusa tudo
    com 401 — é a proteção contra gasto falso se passando pelo Telegram.
+4. Cada pessoa vincula o próprio Telegram pelo app (Conta > Vincular
+   Telegram) e manda `/vincular CÓDIGO` no bot.
 
 O modo polling local continua existindo para validar sem deploy.
 O `render.yaml` ficou como alternativa legada (o Render exige cartão
@@ -135,7 +150,9 @@ mesmo no plano free; o Augusto não quis cadastrar).
 
 ## Segurança
 
-- Só o chat `TELEGRAM_CHAT_ID` é atendido.
+- No webhook, só chats com vínculo em `telegram_links` são atendidos
+  (cada pessoa vincula a própria conta com `/vincular`). No polling
+  local, só o chat `TELEGRAM_CHAT_ID` é atendido.
 - Nunca `service_role`, nunca senha do Postgres, nunca acesso direto ao
   Supabase pelo bot — só o back-end, com o JWT do usuário.
 - Segredos só em variáveis de ambiente (`.env`, `.env.link`), nunca no

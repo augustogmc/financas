@@ -4,9 +4,21 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES } from "@/lib/categories";
-import type { AuditLog, Budget, Goal, Transaction, TransactionType } from "@/lib/types";
+import type { AuditLog, Budget, Goal, Household, HouseholdMember, Transaction, TransactionType } from "@/lib/types";
 
-type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta";
+type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa";
+
+/** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
+async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
+  const { data: session } = await supabase.auth.getSession();
+  const token = session.session?.access_token;
+  const res = await fetch(path, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init?.headers ?? {}) },
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, json };
+}
 
 export default function Dashboard({ email }: { email: string }) {
   const router = useRouter();
@@ -21,6 +33,26 @@ export default function Dashboard({ email }: { email: string }) {
   const [error, setError] = useState("");
   const [filterType, setFilterType] = useState<"todos" | TransactionType>("todos");
   const [filterCategory, setFilterCategory] = useState("todas");
+  const [currentUserId, setCurrentUserId] = useState("");
+
+  // Casa compartilhada (v1.4): os dados pertencem à casa; membros com
+  // can_add=false só consultam (os formulários somem para eles).
+  const [household, setHousehold] = useState<Household | null>(null);
+  const [members, setMembers] = useState<HouseholdMember[]>([]);
+  const [casaLoading, setCasaLoading] = useState(false);
+  const [casaMsg, setCasaMsg] = useState("");
+  const [inviteCanAdd, setInviteCanAdd] = useState(true);
+  const [inviteUrl, setInviteUrl] = useState("");
+  const [inviteExpires, setInviteExpires] = useState("");
+  const [inviteCopied, setInviteCopied] = useState(false);
+
+  // Vínculo do Telegram (v1.4): código gerado no app, usado no bot.
+  const [linkCode, setLinkCode] = useState("");
+  const [linkExpires, setLinkExpires] = useState("");
+  const [linkMsg, setLinkMsg] = useState("");
+  const [linkLoading, setLinkLoading] = useState(false);
+
+  const canWrite = household ? household.role === "owner" || household.can_add : true;
 
   // Formulário de lançamento
   const [fType, setFType] = useState<TransactionType>("despesa");
@@ -78,6 +110,82 @@ export default function Dashboard({ email }: { email: string }) {
 
   useEffect(() => { if (tab === "auditoria") void loadAudit(); }, [tab, loadAudit]);
 
+  // Casa: carrega a casa e os membros (uma vez; atualiza ao abrir a aba).
+  const loadHousehold = useCallback(async () => {
+    setCasaLoading(true); setCasaMsg("");
+    const me = await apiFetch("/api/households/me");
+    if (me.status !== 200) { setError(String(me.json.error ?? "Não consegui carregar a casa.")); setCasaLoading(false); return; }
+    setHousehold(me.json as unknown as Household);
+    const list = await apiFetch("/api/households/members");
+    if (list.status === 200) setMembers((list.json.members ?? []) as HouseholdMember[]);
+    setCasaLoading(false);
+  }, []);
+
+  useEffect(() => { void loadHousehold(); }, [loadHousehold]);
+  useEffect(() => { if (tab === "casa") void loadHousehold(); }, [tab, loadHousehold]);
+  useEffect(() => {
+    void supabase.auth.getSession().then(({ data }) => setCurrentUserId(data.session?.user.id ?? ""));
+  }, []);
+
+  async function generateInvite(e: React.FormEvent) {
+    e.preventDefault();
+    setCasaMsg(""); setInviteUrl(""); setInviteCopied(false);
+    const res = await apiFetch("/api/households/invites", {
+      method: "POST",
+      body: JSON.stringify({ can_add: inviteCanAdd }),
+    });
+    if (res.status !== 200) setCasaMsg(String(res.json.error ?? "Não consegui gerar o convite."));
+    else {
+      setInviteUrl(String(res.json.invite_url ?? ""));
+      setInviteExpires(String(res.json.expires_at ?? ""));
+      setCasaMsg("Convite gerado. Ele só pode ser usado uma vez.");
+    }
+  }
+
+  async function copyInvite() {
+    try { await navigator.clipboard.writeText(inviteUrl); setInviteCopied(true); }
+    catch { setCasaMsg("Não consegui copiar. Selecione o link e copie manualmente."); }
+  }
+
+  async function toggleMemberCanAdd(m: HouseholdMember) {
+    setCasaMsg("");
+    const res = await apiFetch("/api/households/members", {
+      method: "PATCH",
+      body: JSON.stringify({ user_id: m.user_id, can_add: !m.can_add }),
+    });
+    if (res.status !== 200) setCasaMsg(String(res.json.error ?? "Não consegui mudar a permissão."));
+    else await loadHousehold();
+  }
+
+  async function removeMember(m: HouseholdMember) {
+    if (!confirm(`Remover ${m.email} da casa? Ela perde o acesso aos dados e ao bot.`)) return;
+    setCasaMsg("");
+    const res = await apiFetch("/api/households/members", {
+      method: "DELETE",
+      body: JSON.stringify({ user_id: m.user_id }),
+    });
+    if (res.status !== 200) setCasaMsg(String(res.json.error ?? "Não consegui remover o membro."));
+    else { setCasaMsg("Membro removido."); await loadHousehold(); }
+  }
+
+  async function generateLinkCode() {
+    setLinkMsg(""); setLinkCode(""); setLinkLoading(true);
+    const { data: session } = await supabase.auth.getSession();
+    const refreshToken = session.session?.refresh_token;
+    if (!refreshToken) { setLinkMsg("Sessão expirada. Entre de novo e tente outra vez."); setLinkLoading(false); return; }
+    const res = await apiFetch("/api/telegram/link-code", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (res.status !== 200) setLinkMsg(String(res.json.error ?? "Não consegui gerar o código."));
+    else {
+      setLinkCode(String(res.json.code ?? ""));
+      setLinkExpires(String(res.json.expires_at ?? ""));
+      setLinkMsg("Código gerado. Ele vale 10 minutos e só pode ser usado uma vez.");
+    }
+    setLinkLoading(false);
+  }
+
   const monthTx = useMemo(
     () => transactions.filter((t) => t.date.startsWith(month)),
     [transactions, month]
@@ -108,9 +216,9 @@ export default function Dashboard({ email }: { email: string }) {
     const category = fCategory === "__custom" ? fCustomCategory.trim() || "Outros" : fCategory;
     const { data: session } = await supabase.auth.getSession();
     const userId = session.session?.user.id;
-    if (!userId) { router.push("/login"); return; }
+    if (!userId || !household) { router.push("/login"); return; }
     const { error } = await supabase.from("transactions").insert({
-      user_id: userId, type: fType, description: fDesc.trim(), amount, category, date: fDate,
+      user_id: userId, household_id: household.id, type: fType, description: fDesc.trim(), amount, category, date: fDate,
     });
     if (error) setError(error.message);
     else { setFDesc(""); setFAmount(""); await load(); }
@@ -128,10 +236,10 @@ export default function Dashboard({ email }: { email: string }) {
     if (!(limit > 0)) { setError("Informe um limite maior que zero."); return; }
     const { data: session } = await supabase.auth.getSession();
     const userId = session.session?.user.id;
-    if (!userId) { router.push("/login"); return; }
+    if (!userId || !household) { router.push("/login"); return; }
     const { error } = await supabase.from("budgets").upsert(
-      { user_id: userId, category: bCategory, monthly_limit: limit, month },
-      { onConflict: "user_id,category,month" }
+      { user_id: userId, household_id: household.id, category: bCategory, monthly_limit: limit, month },
+      { onConflict: "household_id,category,month" }
     );
     if (error) setError(error.message); else { setBLimit(""); await load(); }
   }
@@ -147,9 +255,9 @@ export default function Dashboard({ email }: { email: string }) {
     if (!gTitle.trim() || !(target > 0)) { setError("Informe o título e um valor alvo maior que zero."); return; }
     const { data: session } = await supabase.auth.getSession();
     const userId = session.session?.user.id;
-    if (!userId) { router.push("/login"); return; }
+    if (!userId || !household) { router.push("/login"); return; }
     const { error } = await supabase.from("goals").insert({
-      user_id: userId, title: gTitle.trim(), target_amount: target, saved_amount: 0,
+      user_id: userId, household_id: household.id, title: gTitle.trim(), target_amount: target, saved_amount: 0,
       deadline: gDeadline || null,
     });
     if (error) setError(error.message); else { setGTitle(""); setGTarget(""); setGDeadline(""); await load(); }
@@ -202,15 +310,18 @@ export default function Dashboard({ email }: { email: string }) {
       </div>
 
       <nav className="tabs">
-        {(["resumo", "lancamentos", "orcamentos", "metas", "auditoria", "conta"] as Tab[]).map((t) => (
+        {(["resumo", "lancamentos", "orcamentos", "metas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "auditoria" ? "Auditoria" : "Conta"}
+            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
           </button>
         ))}
       </nav>
 
       {error && <p className="neg">{error}</p>}
       {loading && <p>Carregando…</p>}
+      {household && !canWrite && (
+        <p className="card">Você só pode consultar esta casa — adicionar, editar ou excluir está liberado só para quem o dono autorizou.</p>
+      )}
 
       {tab === "resumo" && (
         <>
@@ -243,6 +354,7 @@ export default function Dashboard({ email }: { email: string }) {
 
       {tab === "lancamentos" && (
         <>
+          {canWrite && (
           <div className="card">
             <h2>Novo lançamento</h2>
             <form onSubmit={addTransaction}>
@@ -261,6 +373,7 @@ export default function Dashboard({ email }: { email: string }) {
               <div style={{ marginTop: 12 }}><button type="submit">Adicionar</button></div>
             </form>
           </div>
+          )}
           <div className="card">
             <h2>Lançamentos de {monthLabel(month)}</h2>
             <div className="row">
@@ -277,7 +390,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <tbody>{filtered.map((t) => (
                   <tr key={t.id}><td>{t.date}</td><td>{t.description}</td><td>{t.category}</td>
                     <td className={t.type === "receita" ? "pos" : "neg"}>{t.type === "receita" ? "+" : "−"} {brl(Number(t.amount))}</td>
-                    <td><button className="danger" onClick={() => void deleteTransaction(t.id)}>Excluir</button></td></tr>
+                    <td>{canWrite && <button className="danger" onClick={() => void deleteTransaction(t.id)}>Excluir</button>}</td></tr>
                 ))}</tbody></table>
             )}
           </div>
@@ -286,6 +399,7 @@ export default function Dashboard({ email }: { email: string }) {
 
       {tab === "orcamentos" && (
         <>
+          {canWrite && (
           <div className="card">
             <h2>Definir limite mensal — {monthLabel(month)}</h2>
             <form onSubmit={setBudget}>
@@ -296,6 +410,7 @@ export default function Dashboard({ email }: { email: string }) {
               <div style={{ marginTop: 12 }}><button type="submit">Salvar limite</button></div>
             </form>
           </div>
+          )}
           <div className="card">
             <h2>Orçamentos do mês</h2>
             {budgets.length === 0 ? <p className="muted">Nenhum limite definido para este mês.</p> : budgets.map((b) => {
@@ -306,7 +421,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div key={b.id} style={{ margin: "12px 0" }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
                     <span><strong>{b.category}</strong> — {brl(spent)} de {brl(Number(b.monthly_limit))}</span>
-                    <button className="danger" onClick={() => void deleteBudget(b.id)}>Excluir</button>
+                    {canWrite && <button className="danger" onClick={() => void deleteBudget(b.id)}>Excluir</button>}
                   </div>
                   <div className={`bar ${over ? "over" : ""}`}><div style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
                   {over && <p className="neg">Estourou o orçamento em {brl(spent - Number(b.monthly_limit))}.</p>}
@@ -319,6 +434,7 @@ export default function Dashboard({ email }: { email: string }) {
 
       {tab === "metas" && (
         <>
+          {canWrite && (
           <div className="card">
             <h2>Nova meta de economia</h2>
             <form onSubmit={addGoal}>
@@ -330,30 +446,97 @@ export default function Dashboard({ email }: { email: string }) {
               <div style={{ marginTop: 12 }}><button type="submit">Criar meta</button></div>
             </form>
           </div>
+          )}
           {goals.length === 0 ? <p className="muted">Nenhuma meta ainda. Crie a primeira acima.</p> : goals.map((g) => {
             const ratio = Number(g.target_amount) ? Number(g.saved_amount) / Number(g.target_amount) : 0;
             return (
               <div key={g.id} className="card">
                 <div className="row" style={{ justifyContent: "space-between" }}>
                   <strong>{g.title}</strong>
-                  <button className="danger" onClick={() => void deleteGoal(g.id)}>Excluir</button>
+                  {canWrite && <button className="danger" onClick={() => void deleteGoal(g.id)}>Excluir</button>}
                 </div>
                 <p>{brl(Number(g.saved_amount))} de {brl(Number(g.target_amount))} — {Math.round(ratio * 100)}%{g.deadline ? ` · prazo ${g.deadline}` : ""}</p>
                 <div className="bar"><div style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
                 <p className="muted">Faltam {brl(Math.max(0, Number(g.target_amount) - Number(g.saved_amount)))}.</p>
-                <GoalMove goal={g} onMove={(d) => void moveGoal(g, d)} />
+                {canWrite && <GoalMove goal={g} onMove={(d) => void moveGoal(g, d)} />}
               </div>
             );
           })}
         </>
       )}
 
+      {tab === "casa" && (
+        <>
+          <div className="card">
+            <h2>Casa — {household ? household.name : "…"}</h2>
+            <p className="muted">
+              Uma casa é uma conta financeira compartilhada. Quem faz parte vê os
+              mesmos lançamentos, orçamentos e metas — e a Auditoria mostra quem
+              fez cada ação. O dono define quem pode adicionar e quem só consulta.
+            </p>
+            {casaLoading && <p>Carregando…</p>}
+            {casaMsg && <p>{casaMsg}</p>}
+            <button className="ghost" onClick={() => void loadHousehold()}>Atualizar</button>
+          </div>
+
+          <div className="card">
+            <h2>Membros</h2>
+            {members.length === 0 ? <p className="muted">Nenhum membro carregado ainda.</p> : (
+              <table><thead><tr><th>E-mail</th><th>Permissão</th><th /></tr></thead>
+                <tbody>{members.map((m) => (
+                  <tr key={m.user_id}>
+                    <td>{m.email}{m.user_id === currentUserId ? " (você)" : ""}{m.role === "owner" ? " · dono" : ""}</td>
+                    <td>{m.role === "owner" ? "Pode tudo" : m.can_add ? "Pode adicionar" : "Só consultar"}</td>
+                    <td>
+                      {household?.role === "owner" && m.role !== "owner" && (
+                        <span className="row">
+                          <button className="ghost" onClick={() => void toggleMemberCanAdd(m)}>
+                            {m.can_add ? "Passar para só consultar" : "Liberar adição"}
+                          </button>
+                          <button className="danger" onClick={() => void removeMember(m)}>Remover</button>
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}</tbody></table>
+            )}
+          </div>
+
+          {household?.role === "owner" && (
+            <div className="card">
+              <h2>Gerar convite</h2>
+              <p className="muted">
+                O link vale 7 dias e só pode ser usado uma vez. Quem aceitar entra
+                nesta casa com a permissão escolhida abaixo. Não precisa mexer na
+                Vercel — o convite é gerenciado aqui.
+              </p>
+              <form onSubmit={generateInvite}>
+                <label>Permissão de quem aceitar</label>
+                <select value={inviteCanAdd ? "add" : "view"} onChange={(e) => setInviteCanAdd(e.target.value === "add")}>
+                  <option value="add">Pode adicionar (lançar gastos, editar e excluir)</option>
+                  <option value="view">Só consultar (vê tudo, não altera nada)</option>
+                </select>
+                <div style={{ marginTop: 12 }}><button type="submit">Gerar link de convite</button></div>
+              </form>
+              {inviteUrl && (
+                <>
+                  <label>Link do convite {inviteExpires ? `(válido até ${new Date(inviteExpires).toLocaleString("pt-BR")})` : ""}</label>
+                  <input readOnly value={inviteUrl} onClick={(e) => (e.target as HTMLInputElement).select()} />
+                  <div style={{ marginTop: 12 }}><button className="ghost" onClick={() => void copyInvite()}>{inviteCopied ? "Copiado!" : "Copiar link"}</button></div>
+                </>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
       {tab === "conta" && (
+        <>
         <div className="card">
           <h2>Conta — {email}</h2>
           <p className="muted">
             No primeiro acesso, troque a senha temporária por uma senha só sua.
-            Cada usuário só vê os próprios dados.
+            {household ? ` Você faz parte da casa “${household.name}”${household.role === "owner" ? " (você é o dono)" : household.can_add ? " e pode adicionar lançamentos" : " e só pode consultar"}.` : ""}
           </p>
           <form onSubmit={changePassword}>
             <label>Nova senha</label>
@@ -364,24 +547,51 @@ export default function Dashboard({ email }: { email: string }) {
             <div style={{ marginTop: 12 }}><button type="submit">Trocar senha</button></div>
           </form>
         </div>
+
+        <div className="card">
+          <h2>Vincular Telegram</h2>
+          <p className="muted">
+            Para usar o bot @Fianceirobot com a sua conta: gere o código abaixo
+            e envie <strong>/vincular CÓDIGO</strong> no bot. O código vale
+            10 minutos e só pode ser usado uma vez. Cada pessoa da casa vincula
+            o próprio Telegram com a própria conta — o bot passa a agir como
+            você, com a sua permissão da casa.
+          </p>
+          <button onClick={() => void generateLinkCode()} disabled={linkLoading}>
+            {linkLoading ? "Gerando…" : "Gerar código de vínculo"}
+          </button>
+          {linkMsg && <p>{linkMsg}</p>}
+          {linkCode && (
+            <>
+              <p style={{ fontSize: 32, letterSpacing: 6, margin: "12px 0 4px" }}><strong>{linkCode}</strong></p>
+              <p className="muted">
+                Envie no bot: <code>/vincular {linkCode}</code>
+                {linkExpires ? ` · válido até ${new Date(linkExpires).toLocaleTimeString("pt-BR")}` : ""}
+              </p>
+            </>
+          )}
+        </div>
+        </>
       )}
 
       {tab === "auditoria" && (
         <div className="card">
-          <h2>Auditoria — ações feitas via MCP</h2>
+          <h2>Auditoria — ações feitas via MCP e bot</h2>
           <p className="muted">
-            Cada ação de uma IA pelo MCP passa pelo backend e grava uma linha aqui:
-            quem, quando, qual ferramenta e o resultado. Ações feitas direto no
+            Cada ação de uma IA pelo MCP ou pelo bot passa pelo backend e grava
+            uma linha aqui: quem, quando, qual ferramenta e o resultado. Todos
+            os membros da casa veem o log da casa. Ações feitas direto no
             painel não entram neste log. O log é somente leitura e não pode ser
             alterado nem apagado.
           </p>
           <button className="ghost" onClick={() => void loadAudit()}>Atualizar</button>
           {auditLoading && <p>Carregando…</p>}
           {auditLogs.length === 0 && !auditLoading ? <p className="muted">Nenhuma ação via MCP registrada ainda.</p> : (
-            <table><thead><tr><th>Quando</th><th>Ação</th><th>Entidade</th><th>Status</th><th>Detalhe</th></tr></thead>
+            <table><thead><tr><th>Quando</th><th>Quem</th><th>Ação</th><th>Entidade</th><th>Status</th><th>Detalhe</th></tr></thead>
               <tbody>{auditLogs.map((a) => (
                 <tr key={a.id}>
                   <td>{new Date(a.created_at).toLocaleString("pt-BR")}</td>
+                  <td>{a.user_id === currentUserId ? "Você" : `membro ${a.user_id.slice(0, 8)}…`}</td>
                   <td>{a.tool}</td>
                   <td>{a.entity_type}{a.entity_id ? ` · ${a.entity_id.slice(0, 8)}…` : ""}</td>
                   <td className={a.status === "success" ? "pos" : "neg"}>{a.status === "success" ? "ok" : "erro"}</td>

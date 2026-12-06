@@ -1,5 +1,5 @@
 /**
- * Núcleo compartilhado do back-end do Gerenciamento Financeiro (v1.3).
+ * Núcleo compartilhado do back-end do Gerenciamento Financeiro (v1.4).
  *
  * FONTE DA VERDADE da lógica de servidor: este arquivo. Ele é usado:
  *   - pelas rotas de API do Next.js (src/app/api/*) — back-end serverless
@@ -15,11 +15,26 @@
  *   O frontend NÃO usa este núcleo: ele fala direto com o Supabase
  *   (anon + JWT).
  *
+ * CASAS COMPARTILHADAS (v1.4, migração 0005):
+ *   Os dados (transactions, budgets, goals) pertencem a uma CASA
+ *   (household), não a um usuário. Cada usuário é membro de (por
+ *   enquanto) uma casa: o dono (role 'owner') convida por link gerado
+ *   no app e define por membro se ele pode adicionar (can_add) ou só
+ *   consultar. Toda operação de dados resolve a casa do usuário
+ *   (resolveHousehold, com criação preguiçosa para quem ainda não tem
+ *   casa) e filtra por household_id. Escrita exige can_add (ou ser o
+ *   dono); leitura exige ser membro. A auditoria grava household_id e
+ *   o user_id do ator, e é visível a todos os membros da casa.
+ *   O teto de IA (ai_usage) continua POR USUÁRIO, sem mudança.
+ *   O vínculo do bot também saiu das envs: vive em telegram_links /
+ *   telegram_link_codes no banco (ver get_telegram_link_by_chat e
+ *   consume_link_code na migração 0005).
+ *
  * SEGURANÇA (igual ao backend Express original, sem exceção):
  * - O JWT é validado com supabase.auth.getUser(token) e, para cada
  *   consulta, um cliente Supabase é criado com esse MESMO token. O
  *   Postgres aplica o RLS com auth.uid() = id do usuário. Cada operação
- *   filtra explicitamente por user_id ALÉM do RLS.
+ *   filtra explicitamente por household_id ALÉM do RLS.
  * - NUNCA usamos service_role, senha do Postgres ou conexão direta ao
  *   banco. Se SUPABASE_SERVICE_ROLE_KEY estiver definida, TODA chamada
  *   falha (fail-closed). Este módulo nunca chama process.exit: em
@@ -33,7 +48,7 @@
  * - Cada chamada autenticada grava UMA linha em public.audit_logs,
  *   inclusive quando a operação falha (status='error'). A linha é
  *   gravada com o mesmo JWT do usuário, então o RLS da tabela de
- *   auditoria vale (só o próprio usuário pode inserir/ver as suas).
+ *   auditoria vale (membros da casa veem o log da casa).
  * - Chamadas sem JWT válido (401) não gravam linha: não há usuário a
  *   quem atribuir a ação.
  * - `arguments` nunca contém segredos: sanitizeArgs() remove campos
@@ -41,7 +56,7 @@
  * - audit_logs é append-only: a migração 0002 não cria políticas de
  *   update/delete, então nem o dono consegue alterar/apagar o log.
  *
- * MEDIÇÃO DE CUSTO DE IA (v1.2, mantida na v1.3):
+ * MEDIÇÃO DE CUSTO DE IA (v1.2, mantida na v1.3 e v1.4):
  * - POST /api/ai-usage grava UMA linha em public.ai_usage por chamada ao
  *   Gemini feita em nome do usuário, com modelo, tokens e custo ESTIMADO
  *   em USD. Antes de gravar, recusa com 429 se o custo total do mês
@@ -54,9 +69,11 @@
  *   registradas — o teto mensal do back-end é o que vale nos dois modos.
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
+import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 
-export const BACKEND_VERSION = "1.3.0";
+export const BACKEND_VERSION = "1.4.0";
 
 export class HttpError extends Error {
   status: number;
@@ -123,9 +140,76 @@ function monthRange(month: string): { start: string; end: string } {
   return { start, end: `${month}-${String(lastDay).padStart(2, "0")}` };
 }
 
+export interface HouseholdMembership {
+  id: string;
+  name: string;
+  role: "owner" | "member";
+  can_add: boolean;
+  owner_id: string;
+}
+
 export interface Authed {
   userId: string;
   db: SupabaseClient;
+  /** Casa do usuário (v1.4). Resolvida em authenticate(); nunca nula. */
+  household: HouseholdMembership;
+}
+
+/**
+ * Resolve a casa do usuário: a primeira onde ele é membro. Se ele ainda
+ * não tem casa (cadastro anterior à migração 0005 ou trigger ausente),
+ * cria uma casa própria com ele como owner. Exige a migração 0005
+ * aplicada: sem as tabelas, lança 500 com mensagem clara.
+ */
+export async function resolveHousehold(db: SupabaseClient, userId: string): Promise<HouseholdMembership> {
+  const { data: memberships, error } = await db
+    .from("household_members")
+    .select("household_id, role, can_add, created_at")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: true })
+    .limit(1);
+  if (error) {
+    throw httpError(
+      500,
+      "Não consegui resolver a casa do usuário. Aplique a migração 0005_households.sql no Supabase antes de usar esta versão."
+    );
+  }
+  const m = (memberships ?? [])[0] as
+    | { household_id: string; role: "owner" | "member"; can_add: boolean }
+    | undefined;
+  if (m) {
+    const { data: house, error: e2 } = await db
+      .from("households")
+      .select("id, name, owner_id")
+      .eq("id", m.household_id)
+      .single();
+    if (e2 || !house) throw httpError(500, "Casa do usuário não encontrada.");
+    const h = house as { id: string; name: string; owner_id: string };
+    return { id: h.id, name: h.name, role: m.role, can_add: m.can_add, owner_id: h.owner_id };
+  }
+  // Sem casa: cria uma própria (o usuário vira dono dela).
+  const { data: house, error: e3 } = await db
+    .from("households")
+    .insert({ owner_id: userId, name: "Minha casa" })
+    .select("id, name, owner_id")
+    .single();
+  if (e3 || !house) throw new Error(e3?.message ?? "Não consegui criar a casa do usuário.");
+  const h = house as { id: string; name: string; owner_id: string };
+  const { error: e4 } = await db
+    .from("household_members")
+    .insert({ household_id: h.id, user_id: userId, role: "owner", can_add: true });
+  if (e4) throw new Error(e4.message);
+  return { id: h.id, name: h.name, role: "owner", can_add: true, owner_id: h.owner_id };
+}
+
+/** Escrita exige poder adicionar (owner sempre pode). Sem isso, 403. */
+export function requireHouseholdWrite(auth: Authed): void {
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    throw httpError(
+      403,
+      "Você só pode consultar esta casa. Peça ao dono para liberar a adição de lançamentos."
+    );
+  }
 }
 
 export async function authenticate(authHeader: string | null): Promise<Authed> {
@@ -140,7 +224,8 @@ export async function authenticate(authHeader: string | null): Promise<Authed> {
     auth: { persistSession: false, autoRefreshToken: false },
     global: { headers: { Authorization: `Bearer ${token}` } },
   });
-  return { userId: data.user.id, db };
+  const household = await resolveHousehold(db, data.user.id);
+  return { userId: data.user.id, db, household };
 }
 
 // --- Auditoria ------------------------------------------------------------
@@ -167,9 +252,10 @@ export interface AuditInput {
   error?: string | null;
 }
 
-async function writeAudit(db: SupabaseClient, userId: string, a: AuditInput): Promise<void> {
+async function writeAudit(db: SupabaseClient, auth: Authed, a: AuditInput): Promise<void> {
   const { error } = await db.from("audit_logs").insert({
-    user_id: userId,
+    user_id: auth.userId,
+    household_id: auth.household.id,
     tool: a.tool,
     entity_type: a.entityType,
     entity_id: a.entityId,
@@ -178,7 +264,7 @@ async function writeAudit(db: SupabaseClient, userId: string, a: AuditInput): Pr
     error: a.error ?? null,
   });
   if (error) {
-    console.error("Falha ao gravar audit_logs:", error.message, "| tool:", a.tool, "| user:", userId);
+    console.error("Falha ao gravar audit_logs:", error.message, "| tool:", a.tool, "| user:", auth.userId);
   }
 }
 
@@ -247,12 +333,12 @@ export async function runAudited(
   const args = { ...body, ...params };
   try {
     const { entityType, entityId, result } = await handler(auth, body, params);
-    await writeAudit(auth.db, auth.userId, { tool, entityType, entityId, args, status: "success" });
+    await writeAudit(auth.db, auth, { tool, entityType, entityId, args, status: "success" });
     return { status: 200, json: result };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Erro interno.";
     const status = err instanceof HttpError ? err.status : 400;
-    await writeAudit(auth.db, auth.userId, {
+    await writeAudit(auth.db, auth, {
       tool,
       entityType: toolEntity(tool),
       entityId: entityIdFromArgs(args),
@@ -269,6 +355,8 @@ function toolEntity(tool: string): string {
   if (tool.includes("budget")) return "budget";
   if (tool.includes("goal")) return "goal";
   if (tool.includes("ai_usage")) return "ai_usage";
+  if (tool.includes("household")) return "household";
+  if (tool.includes("telegram_link")) return "telegram_link";
   return "month_data";
 }
 
@@ -276,17 +364,18 @@ function entityIdFromArgs(args: Record<string, unknown>): string | null {
   return typeof args.id === "string" && UUID_RE.test(args.id) ? args.id : null;
 }
 
-// --- Operações ------------------------------------------------------------
+// --- Operações (v1.4: escopo da CASA; escrita exige can_add) -------------
 export const getMonthData: Handler = async (auth, body) => {
   const { month } = monthDataSchema.parse(body ?? {});
   const m = month ?? currentMonth();
   const { start, end } = monthRange(m);
-  const { userId, db } = auth;
+  const { db, household } = auth;
+  const hid = household.id;
   const [tx, bd, gl, all] = await Promise.all([
-    db.from("transactions").select("*").eq("user_id", userId).gte("date", start).lte("date", end).order("date", { ascending: false }),
-    db.from("budgets").select("*").eq("user_id", userId).eq("month", m),
-    db.from("goals").select("*").eq("user_id", userId).order("created_at"),
-    db.from("transactions").select("type,amount,date").eq("user_id", userId).lte("date", end),
+    db.from("transactions").select("*").eq("household_id", hid).gte("date", start).lte("date", end).order("date", { ascending: false }),
+    db.from("budgets").select("*").eq("household_id", hid).eq("month", m),
+    db.from("goals").select("*").eq("household_id", hid).order("created_at"),
+    db.from("transactions").select("type,amount,date").eq("household_id", hid).lte("date", end),
   ]);
   const err = tx.error ?? bd.error ?? gl.error ?? all.error;
   if (err) throw new Error(err.message);
@@ -322,10 +411,11 @@ export const getMonthData: Handler = async (auth, body) => {
 };
 
 export const addTransaction: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
   const input = addTransactionSchema.parse(body ?? {});
   const { data, error } = await auth.db
     .from("transactions")
-    .insert({ user_id: auth.userId, ...input })
+    .insert({ user_id: auth.userId, household_id: auth.household.id, ...input })
     .select()
     .single();
   if (error) throw new Error(error.message);
@@ -333,25 +423,27 @@ export const addTransaction: Handler = async (auth, body) => {
 };
 
 export const deleteTransaction: Handler = async (auth, _body, params) => {
+  requireHouseholdWrite(auth);
   const { id } = uuidParamSchema.parse(params);
   const { error, count } = await auth.db
     .from("transactions")
     .delete({ count: "exact" })
     .eq("id", id)
-    .eq("user_id", auth.userId);
+    .eq("household_id", auth.household.id);
   if (error) throw new Error(error.message);
-  if (!count) throw httpError(404, "Lançamento não encontrado ou não pertence a este usuário.");
+  if (!count) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
   return { entityType: "transaction", entityId: id, result: { deleted: id } };
 };
 
 export const setBudget: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
   const input = setBudgetSchema.parse(body ?? {});
   const m = input.month ?? currentMonth();
   const { data, error } = await auth.db
     .from("budgets")
     .upsert(
-      { user_id: auth.userId, category: input.category, monthly_limit: input.monthly_limit, month: m },
-      { onConflict: "user_id,category,month" }
+      { user_id: auth.userId, household_id: auth.household.id, category: input.category, monthly_limit: input.monthly_limit, month: m },
+      { onConflict: "household_id,category,month" }
     )
     .select()
     .single();
@@ -360,23 +452,26 @@ export const setBudget: Handler = async (auth, body) => {
 };
 
 export const deleteBudget: Handler = async (auth, _body, params) => {
+  requireHouseholdWrite(auth);
   const { id } = uuidParamSchema.parse(params);
   const { error, count } = await auth.db
     .from("budgets")
     .delete({ count: "exact" })
     .eq("id", id)
-    .eq("user_id", auth.userId);
+    .eq("household_id", auth.household.id);
   if (error) throw new Error(error.message);
-  if (!count) throw httpError(404, "Orçamento não encontrado ou não pertence a este usuário.");
+  if (!count) throw httpError(404, "Orçamento não encontrado ou não pertence a esta casa.");
   return { entityType: "budget", entityId: id, result: { deleted: id } };
 };
 
 export const addGoal: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
   const input = addGoalSchema.parse(body ?? {});
   const { data, error } = await auth.db
     .from("goals")
     .insert({
       user_id: auth.userId,
+      household_id: auth.household.id,
       title: input.title,
       target_amount: input.target_amount,
       saved_amount: 0,
@@ -389,21 +484,22 @@ export const addGoal: Handler = async (auth, body) => {
 };
 
 export const updateGoal: Handler = async (auth, body, params) => {
+  requireHouseholdWrite(auth);
   const { id } = uuidParamSchema.parse(params);
   const { amount } = updateGoalSchema.parse(body ?? {});
   const { data: goal, error: e1 } = await auth.db
     .from("goals")
     .select("*")
     .eq("id", id)
-    .eq("user_id", auth.userId)
+    .eq("household_id", auth.household.id)
     .single();
-  if (e1 || !goal) throw httpError(404, "Meta não encontrada ou não pertence a este usuário.");
+  if (e1 || !goal) throw httpError(404, "Meta não encontrada ou não pertence a esta casa.");
   const saved = Math.max(0, Number((goal as { saved_amount: number }).saved_amount) + amount);
   const { data, error } = await auth.db
     .from("goals")
     .update({ saved_amount: saved })
     .eq("id", id)
-    .eq("user_id", auth.userId)
+    .eq("household_id", auth.household.id)
     .select()
     .single();
   if (error) throw new Error(error.message);
@@ -411,14 +507,15 @@ export const updateGoal: Handler = async (auth, body, params) => {
 };
 
 export const deleteGoal: Handler = async (auth, _body, params) => {
+  requireHouseholdWrite(auth);
   const { id } = uuidParamSchema.parse(params);
   const { error, count } = await auth.db
     .from("goals")
     .delete({ count: "exact" })
     .eq("id", id)
-    .eq("user_id", auth.userId);
+    .eq("household_id", auth.household.id);
   if (error) throw new Error(error.message);
-  if (!count) throw httpError(404, "Meta não encontrada ou não pertence a este usuário.");
+  if (!count) throw httpError(404, "Meta não encontrada ou não pertence a esta casa.");
   return { entityType: "goal", entityId: id, result: { deleted: id } };
 };
 
@@ -563,4 +660,308 @@ export async function takePendingExpense(
   await db.from("telegram_pending").delete().eq("user_id", userId).eq("chat_id", chatId);
   if (expired) return null;
   return (data as { expense: PendingExpense }).expense;
+}
+
+// --- Casas, convites e vínculo do Telegram (v1.4) -------------------------
+// O dono convida por link gerado no app; o convidado aceita e entra na
+// casa com a permissão definida no convite. O vínculo do bot vive no
+// banco (telegram_links / telegram_link_codes) — nada de env por pessoa.
+
+export const createInviteSchema = z.object({ can_add: z.boolean() });
+export const acceptInviteSchema = z.object({ token: z.string().min(1) });
+export const updateMemberSchema = z.object({ user_id: z.string().regex(UUID_RE), can_add: z.boolean() });
+export const removeMemberSchema = z.object({ user_id: z.string().regex(UUID_RE) });
+export const linkCodeSchema = z.object({ refresh_token: z.string().min(1) });
+
+export const INVITE_EXPIRY_DAYS = 7;
+export const LINK_CODE_EXPIRY_MINUTES = 10;
+
+function appBaseUrl(): string {
+  return (process.env.NEXT_PUBLIC_APP_URL ?? "https://financas-xi-beryl.vercel.app").replace(/\/$/, "");
+}
+
+function botLinkSecret(): string {
+  const secret = process.env.BOT_LINK_SECRET;
+  if (!secret || secret.length < 16) {
+    throw httpError(500, "BOT_LINK_SECRET não configurado no servidor (mín. 16 caracteres).");
+  }
+  return secret;
+}
+
+/** Gera um código de vínculo: 8 caracteres alfanuméricos sem ambiguidade (sem 0/O, 1/I/l). */
+function generateLinkCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = randomBytes(8);
+  return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+}
+
+function requireHouseholdOwner(auth: Authed): void {
+  if (auth.household.role !== "owner") {
+    throw httpError(403, "Só o dono da casa pode fazer isso.");
+  }
+}
+
+/** GET /api/households/me — a casa do usuário (com e-mail do dono). */
+export async function getHouseholdMe(authHeader: string | null): Promise<AuditedResult> {
+  let auth: Authed;
+  try {
+    auth = await authenticate(authHeader);
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 401;
+    return { status, json: { error: err instanceof Error ? err.message : "Não autenticado." } };
+  }
+  try {
+    const { data: owner, error } = await auth.db
+      .from("profiles")
+      .select("email")
+      .eq("id", auth.household.owner_id)
+      .single();
+    if (error) throw new Error(error.message);
+    return {
+      status: 200,
+      json: {
+        id: auth.household.id,
+        name: auth.household.name,
+        role: auth.household.role,
+        can_add: auth.household.can_add,
+        owner_id: auth.household.owner_id,
+        owner_email: (owner as { email: string }).email,
+      },
+    };
+  } catch (err) {
+    return { status: 400, json: { error: err instanceof Error ? err.message : "Erro interno." } };
+  }
+}
+
+/** POST /api/households/invites — só o dono; devolve o link (o token em claro só aparece aqui). */
+export const createHouseholdInvite: Handler = async (auth, body) => {
+  requireHouseholdOwner(auth);
+  const { can_add } = createInviteSchema.parse(body ?? {});
+  const token = randomBytes(24).toString("base64url");
+  const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+  const expiresAt = new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60_000).toISOString();
+  const { data, error } = await auth.db
+    .from("household_invites")
+    .insert({
+      household_id: auth.household.id,
+      token_hash: tokenHash,
+      can_add,
+      expires_at: expiresAt,
+      created_by: auth.userId,
+    })
+    .select("id, expires_at, can_add")
+    .single();
+  if (error) throw new Error(error.message);
+  const row = data as { id: string; expires_at: string; can_add: boolean };
+  return {
+    entityType: "household_invite",
+    entityId: row.id,
+    result: {
+      invite_url: `${appBaseUrl()}/convite/${token}`,
+      expires_at: row.expires_at,
+      can_add: row.can_add,
+    },
+  };
+};
+
+/** POST /api/households/accept — entra na casa do convite. */
+export const acceptHouseholdInvite: Handler = async (auth, body) => {
+  const { token } = acceptInviteSchema.parse(body ?? {});
+  const { data, error } = await auth.db.rpc("accept_invite", { p_token: token });
+  if (error) throw new Error(error.message);
+  const row = ((data ?? []) as { household_id: string; can_add: boolean }[])[0];
+  if (!row) throw new Error("Convite inválido.");
+  const { data: house, error: e2 } = await auth.db
+    .from("households")
+    .select("id, name")
+    .eq("id", row.household_id)
+    .single();
+  if (e2 || !house) throw new Error(e2?.message ?? "Casa não encontrada.");
+  return {
+    entityType: "household",
+    entityId: row.household_id,
+    result: { household_id: row.household_id, name: (house as { name: string }).name, can_add: row.can_add },
+  };
+};
+
+/** GET /api/households/members — membros da casa, com e-mail (via profiles). */
+export async function listHouseholdMembers(authHeader: string | null): Promise<AuditedResult> {
+  let auth: Authed;
+  try {
+    auth = await authenticate(authHeader);
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 401;
+    return { status, json: { error: err instanceof Error ? err.message : "Não autenticado." } };
+  }
+  try {
+    const { data: members, error } = await auth.db
+      .from("household_members")
+      .select("user_id, role, can_add, created_at")
+      .eq("household_id", auth.household.id)
+      .order("created_at", { ascending: true });
+    if (error) throw new Error(error.message);
+    const rows = (members ?? []) as { user_id: string; role: string; can_add: boolean; created_at: string }[];
+    const ids = rows.map((r) => r.user_id);
+    const { data: profiles, error: e2 } = await auth.db.from("profiles").select("id, email").in("id", ids);
+    if (e2) throw new Error(e2.message);
+    const emailById = new Map(((profiles ?? []) as { id: string; email: string }[]).map((p) => [p.id, p.email]));
+    return {
+      status: 200,
+      json: {
+        members: rows.map((r) => ({
+          user_id: r.user_id,
+          email: emailById.get(r.user_id) ?? "",
+          role: r.role,
+          can_add: r.can_add,
+          created_at: r.created_at,
+        })),
+      },
+    };
+  } catch (err) {
+    return { status: 400, json: { error: err instanceof Error ? err.message : "Erro interno." } };
+  }
+}
+
+/** PATCH /api/households/members — só o dono; muda can_add (nunca do owner). */
+export const updateHouseholdMember: Handler = async (auth, body) => {
+  requireHouseholdOwner(auth);
+  const { user_id, can_add } = updateMemberSchema.parse(body ?? {});
+  const { data: target, error: e1 } = await auth.db
+    .from("household_members")
+    .select("user_id, role")
+    .eq("household_id", auth.household.id)
+    .eq("user_id", user_id)
+    .single();
+  if (e1 || !target) throw httpError(404, "Membro não encontrado nesta casa.");
+  if ((target as { role: string }).role === "owner") {
+    throw httpError(400, "A permissão do dono não pode ser alterada.");
+  }
+  const { data, error } = await auth.db
+    .from("household_members")
+    .update({ can_add })
+    .eq("household_id", auth.household.id)
+    .eq("user_id", user_id)
+    .select("user_id, role, can_add")
+    .single();
+  if (error) throw new Error(error.message);
+  return { entityType: "household_member", entityId: user_id, result: data };
+};
+
+/** DELETE /api/households/members — só o dono; remove o membro (nunca o owner) e corta o vínculo do bot dele. */
+export const removeHouseholdMember: Handler = async (auth, body) => {
+  requireHouseholdOwner(auth);
+  const { user_id } = removeMemberSchema.parse(body ?? {});
+  const { data: target, error: e1 } = await auth.db
+    .from("household_members")
+    .select("user_id, role")
+    .eq("household_id", auth.household.id)
+    .eq("user_id", user_id)
+    .single();
+  if (e1 || !target) throw httpError(404, "Membro não encontrado nesta casa.");
+  if ((target as { role: string }).role === "owner") {
+    throw httpError(400, "O dono não pode ser removido da casa.");
+  }
+  const { error } = await auth.db
+    .from("household_members")
+    .delete()
+    .eq("household_id", auth.household.id)
+    .eq("user_id", user_id);
+  if (error) throw new Error(error.message);
+  // Corta o vínculo do bot do membro removido: sem casa, o webhook não
+  // deve mais agir em nome dele.
+  await auth.db.from("telegram_links").delete().eq("user_id", user_id);
+  return { entityType: "household_member", entityId: user_id, result: { removed: user_id } };
+};
+
+/**
+ * POST /api/telegram/link-code — gera o código de vínculo do Telegram.
+ * O front envia o refresh token da sessão atual; o servidor cifra com
+ * BOT_LINK_SECRET e grava em telegram_link_codes (só o código volta).
+ * O refresh token NUNCA é devolvido, logado ou gravado em claro.
+ * NÃO validamos o token com refreshSession aqui de propósito: isso
+ * rodaria a rotação do token e derrubaria a sessão do navegador. A
+ * confiança vem do JWT da chamada (só o dono da sessão gera o código)
+ * e do código em si, que só quem está logado vê.
+ */
+export async function createTelegramLinkCode(
+  authHeader: string | null,
+  body: Record<string, unknown>
+): Promise<AuditedResult> {
+  let auth: Authed;
+  try {
+    auth = await authenticate(authHeader);
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 401;
+    return { status, json: { error: err instanceof Error ? err.message : "Não autenticado." } };
+  }
+  try {
+    const { refresh_token } = linkCodeSchema.parse(body ?? {});
+    const secret = botLinkSecret();
+    const encrypted = encryptRefreshToken(secret, refresh_token);
+    const expiresAt = new Date(Date.now() + LINK_CODE_EXPIRY_MINUTES * 60_000).toISOString();
+    let code = "";
+    let inserted = false;
+    for (let attempt = 0; attempt < 5 && !inserted; attempt++) {
+      code = generateLinkCode();
+      const { error } = await auth.db
+        .from("telegram_link_codes")
+        .insert({ code, user_id: auth.userId, refresh_token_enc: encrypted, expires_at: expiresAt });
+      if (!error) inserted = true;
+      else if (!String(error.message).includes("duplicate")) throw new Error(error.message);
+    }
+    if (!inserted) throw new Error("Não consegui gerar o código. Tente novamente.");
+    return { status: 200, json: { code, expires_at: expiresAt } };
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 400;
+    return { status, json: { error: err instanceof Error ? err.message : "Erro interno." } };
+  }
+}
+
+/** Dados do convite para a página /convite/[token] (sem login). O token é o segredo. */
+export async function getInviteInfo(token: string): Promise<AuditedResult> {
+  requireNoServiceRole();
+  try {
+    const { data, error } = await anonClient().rpc("get_invite_info", { p_token: token });
+    if (error) throw new Error(error.message);
+    const row = ((data ?? []) as {
+      household_id: string;
+      household_name: string;
+      owner_email: string;
+      can_add: boolean;
+      expires_at: string;
+      is_used: boolean;
+    }[])[0];
+    if (!row) return { status: 404, json: { error: "Convite inválido." } };
+    return { status: 200, json: row };
+  } catch (err) {
+    return { status: 400, json: { error: err instanceof Error ? err.message : "Erro interno." } };
+  }
+}
+
+// --- Vínculo do bot no banco (webhook v1.4) --------------------------------
+// O webhook não tem JWT antes de saber quem é o chat: resolve o vínculo
+// pela função SECURITY DEFINER get_telegram_link_by_chat (anon) e só
+// depois renova o JWT. O valor devolvido é o refresh token CIFRADO —
+// inútil sem BOT_LINK_SECRET, que só existe no servidor.
+
+export interface TelegramLink {
+  userId: string;
+  refreshTokenEnc: string;
+}
+
+export async function fetchTelegramLinkByChat(chatId: number): Promise<TelegramLink | null> {
+  requireNoServiceRole();
+  const { data, error } = await anonClient().rpc("get_telegram_link_by_chat", { p_chat_id: chatId });
+  if (error) throw new Error(error.message);
+  const row = ((data ?? []) as { user_id: string; refresh_token_enc: string }[])[0];
+  return row ? { userId: row.user_id, refreshTokenEnc: row.refresh_token_enc } : null;
+}
+
+export async function consumeTelegramLinkCode(code: string): Promise<TelegramLink> {
+  requireNoServiceRole();
+  const { data, error } = await anonClient().rpc("consume_link_code", { p_code: code });
+  if (error) throw new Error("Código inválido ou expirado.");
+  const row = ((data ?? []) as { user_id: string; refresh_token_enc: string }[])[0];
+  if (!row) throw new Error("Código inválido ou expirado.");
+  return { userId: row.user_id, refreshTokenEnc: row.refresh_token_enc };
 }

@@ -3,6 +3,7 @@ export type TransactionType = "receita" | "despesa";
 export interface Transaction {
   id: string;
   user_id: string;
+  household_id: string;
   type: TransactionType;
   description: string;
   amount: number;
@@ -14,6 +15,7 @@ export interface Transaction {
 export interface Budget {
   id: string;
   user_id: string;
+  household_id: string;
   category: string;
   monthly_limit: number;
   month: string; // YYYY-MM
@@ -23,10 +25,28 @@ export interface Budget {
 export interface Goal {
   id: string;
   user_id: string;
+  household_id: string;
   title: string;
   target_amount: number;
   saved_amount: number;
   deadline: string | null;
+  created_at: string;
+}
+
+export interface Household {
+  id: string;
+  name: string;
+  role: "owner" | "member";
+  can_add: boolean;
+  owner_id: string;
+  owner_email: string;
+}
+
+export interface HouseholdMember {
+  user_id: string;
+  email: string;
+  role: "owner" | "member";
+  can_add: boolean;
   created_at: string;
 }
 
@@ -45,6 +65,7 @@ export interface MonthData {
 export interface AuditLog {
   id: string;
   user_id: string;
+  household_id: string;
   tool: string;
   entity_type: string;
   entity_id: string | null;

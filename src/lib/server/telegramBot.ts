@@ -1,5 +1,5 @@
 /**
- * Bot do Telegram como webhook serverless (v1.3).
+ * Bot do Telegram como webhook serverless (v1.4).
  *
  * Mesma lógica do bot de polling (telegram-bot/src/index.ts) — texto,
  * foto e voz -> Gemini -> confirmação com botões inline -> POST de
@@ -17,6 +17,19 @@
  *   - o JWT é renovado do refresh token cifrado (linkCrypto) e guardado
  *     em cache de módulo apenas até expirar.
  *
+ * VÍNCULO POR CHAT (v1.4, migração 0005): acabou o vínculo único por
+ * env. Cada chat autorizado tem o próprio vínculo em telegram_links
+ * (refresh token cifrado). O webhook resolve o vínculo pela função
+ * get_telegram_link_by_chat(chat_id); sem vínculo, o bot explica como
+ * vincular (app: Conta > Vincular Telegram, depois /vincular CÓDIGO)
+ * e não processa gastos. O comando /vincular consome o código gerado
+ * no app (consume_link_code) e grava o vínculo. As envs legadas
+ * TELEGRAM_CHAT_ID e TELEGRAM_LINKED_REFRESH_TOKEN_ENC são ignoradas.
+ *
+ * CASAS (v1.4): o usuário vinculado pertence a uma casa. Quem só pode
+ * consultar (can_add=false) pode usar /uso, mas o bot recusa criar
+ * gastos — antes mesmo de gastar cota do Gemini.
+ *
  * Regras reaproveitadas sem duplicar: parse e prompt do Gemini
  * (telegram-bot/src/parse.ts), preços (telegram-bot/src/pricing.ts) e
  * cifra do vínculo (telegram-bot/src/linkCrypto.ts).
@@ -25,8 +38,8 @@
  * - A rota (src/app/api/telegram/webhook/route.ts) valida o header
  *   X-Telegram-Bot-Api-Secret-Token antes de chamar qualquer função
  *   daqui; sem o segredo, nada é processado.
- * - Só responde ao chat TELEGRAM_CHAT_ID. Qualquer outro chat é
- *   ignorado (o /start recebe uma recusa educada, como no polling).
+ * - Só responde a chats com vínculo em telegram_links. Qualquer outro
+ *   chat recebe só a explicação de como vincular.
  * - NUNCA usamos service_role. O bot só age com o JWT do usuário
  *   renovado do vínculo; o RLS isola os dados.
  * - Segredos só em variáveis de ambiente, nunca no código e nunca no
@@ -34,7 +47,7 @@
  */
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
-import { decryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
+import { decryptRefreshToken, encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { estimateCostUsd } from "../../../telegram-bot/src/pricing.js";
 import {
   formatExpense,
@@ -46,13 +59,16 @@ import {
 import {
   addTransaction,
   authenticate,
+  consumeTelegramLinkCode,
   countAiUsageToday,
+  fetchTelegramLinkByChat,
   logAiUsage,
   monthAiUsageTotals,
   runAudited,
   savePendingExpense,
   takePendingExpense,
   type Authed,
+  type TelegramLink,
 } from "./backend.js";
 
 // --- Tipos mínimos do update do Telegram ----------------------------------
@@ -80,10 +96,8 @@ export interface TelegramCallbackQuery {
 // --- Configuração (leitura preguiçosa; nada é exigido na importação) ------
 interface BotConfig {
   botToken: string;
-  chatId: string;
   geminiApiKey: string;
   botLinkSecret: string;
-  linkedRefreshTokenEnc: string;
   geminiModel: string;
   aiMonthlyCapUsd: number;
   aiDailyLimit: number;
@@ -99,10 +113,8 @@ function config(): BotConfig {
   if (secret.length < 16) throw new Error("BOT_LINK_SECRET precisa ter ao menos 16 caracteres.");
   return {
     botToken: required("TELEGRAM_BOT_TOKEN"),
-    chatId: required("TELEGRAM_CHAT_ID"),
     geminiApiKey: required("GEMINI_API_KEY"),
     botLinkSecret: secret,
-    linkedRefreshTokenEnc: required("TELEGRAM_LINKED_REFRESH_TOKEN_ENC"),
     geminiModel: process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
     aiMonthlyCapUsd: Number(process.env.AI_MONTHLY_CAP_USD ?? "1.00"),
     aiDailyLimit: Number(process.env.AI_DAILY_LIMIT ?? "20"),
@@ -111,6 +123,10 @@ function config(): BotConfig {
 
 function supabaseUrl(): string {
   return process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
+}
+
+function supabaseAnonKey(): string {
+  return process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
 }
 
 // --- Telegram Bot API (fetch direto) ---------------------------------------
@@ -158,34 +174,89 @@ async function downloadTelegramFile(cfg: BotConfig, fileId: string): Promise<Buf
   return Buffer.from(await res.arrayBuffer());
 }
 
-// --- JWT do usuário (renovado sob demanda, nunca guardado em disco) -------
-let cachedJwt: { token: string; expiresAtMs: number } | null = null;
-let cachedRefreshToken: string | null = null;
+const LINK_INSTRUCTIONS =
+  "Para usar o bot, vincule sua conta do app:\n" +
+  "1. No app, abra a aba Conta e toque em “Vincular Telegram”.\n" +
+  "2. Envie aqui: /vincular CÓDIGO (o código vale 10 minutos).";
 
-async function getJwt(cfg: BotConfig): Promise<string> {
-  const now = Date.now();
-  if (cachedJwt && cachedJwt.expiresAtMs - now > 60_000) return cachedJwt.token;
-  if (!cachedRefreshToken) {
-    try {
-      cachedRefreshToken = decryptRefreshToken(cfg.botLinkSecret, cfg.linkedRefreshTokenEnc);
-    } catch {
-      throw new Error("Não consegui decifrar o vínculo. Refaça o vínculo com `npm run link`.");
-    }
-  }
-  const supabase = createClient(supabaseUrl(), process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "", {
+// --- JWT do usuário (renovado sob demanda, nunca guardado em disco) -------
+// Cache por chat (a instância serverless pode atender vários chats).
+// Guarda só o JWT e o refresh token em claro em memória, até expirar.
+const jwtCache = new Map<number, { token: string; expiresAtMs: number; refreshToken: string }>();
+
+async function refreshJwt(
+  cfg: BotConfig,
+  chatId: number,
+  userId: string,
+  refreshToken: string
+): Promise<{ token: string; expiresAtMs: number; refreshToken: string }> {
+  const supabase = createClient(supabaseUrl(), supabaseAnonKey(), {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  const { data, error } = await supabase.auth.refreshSession({ refresh_token: cachedRefreshToken });
+  const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
   if (error || !data.session) {
-    cachedJwt = null;
-    throw new Error("Não consegui renovar o login. Refaça o vínculo com `npm run link`.");
+    jwtCache.delete(chatId);
+    throw new Error("Não consegui renovar o login. Vincule novamente: /vincular com um código novo do app.");
   }
-  cachedJwt = { token: data.session.access_token, expiresAtMs: (data.session.expires_at ?? 0) * 1000 };
-  return cachedJwt.token;
+  const nextRefresh = data.session.refresh_token ?? refreshToken;
+  const entry = {
+    token: data.session.access_token,
+    expiresAtMs: (data.session.expires_at ?? 0) * 1000,
+    refreshToken: nextRefresh,
+  };
+  jwtCache.set(chatId, entry);
+  // Se o Supabase rotacionou o refresh token, persiste o novo cifrado
+  // para o próximo uso não falhar com o token antigo.
+  if (nextRefresh !== refreshToken) {
+    const authed = createClient(supabaseUrl(), supabaseAnonKey(), {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { headers: { Authorization: `Bearer ${entry.token}` } },
+    });
+    const { error: upErr } = await authed.from("telegram_links").upsert(
+      {
+        chat_id: chatId,
+        user_id: userId,
+        refresh_token_enc: encryptRefreshToken(cfg.botLinkSecret, nextRefresh),
+      },
+      { onConflict: "chat_id" }
+    );
+    if (upErr) console.error("Falha ao atualizar o vínculo rotacionado:", upErr.message);
+  }
+  return entry;
+}
+
+async function getJwt(cfg: BotConfig, chatId: number, link: TelegramLink): Promise<string> {
+  const now = Date.now();
+  const cached = jwtCache.get(chatId);
+  if (cached && cached.expiresAtMs - now > 60_000) return cached.token;
+  let refreshToken: string;
+  if (cached) {
+    refreshToken = cached.refreshToken;
+  } else {
+    try {
+      refreshToken = decryptRefreshToken(cfg.botLinkSecret, link.refreshTokenEnc);
+    } catch {
+      throw new Error("Não consegui decifrar o vínculo. Vincule novamente com um código novo do app.");
+    }
+  }
+  const entry = await refreshJwt(cfg, chatId, link.userId, refreshToken);
+  return entry.token;
 }
 
 function authHeader(jwt: string): string {
   return `Bearer ${jwt}`;
+}
+
+/** Resolve o vínculo do chat e autentica. null = chat sem vínculo. */
+async function getLinkedAuth(
+  cfg: BotConfig,
+  chatId: number
+): Promise<{ jwt: string; auth: Authed } | null> {
+  const link = await fetchTelegramLinkByChat(chatId);
+  if (!link) return null;
+  const jwt = await getJwt(cfg, chatId, link);
+  const auth = await authenticate(authHeader(jwt));
+  return { jwt, auth };
 }
 
 // --- Uso de IA --------------------------------------------------------------
@@ -213,6 +284,16 @@ async function handleExpenseInput(
   chatId: number,
   parts: { text?: string; image?: Buffer; audio?: Buffer }
 ): Promise<void> {
+  // Quem só consulta não gasta cota do Gemini: recusa antes de tudo.
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode adicionar lançamentos. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+
   const today = todayBrasilia();
 
   // Freio diário (conta chamadas registradas em ai_usage hoje).
@@ -309,6 +390,14 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     await sendMessage(cfg, chatId, "Nada para confirmar — envie o gasto novamente (a confirmação expira em 30 minutos).");
     return;
   }
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode adicionar lançamentos. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
   const result = await runAudited("add_transaction", authHeader(jwt), expense as unknown as Record<string, unknown>, {}, addTransaction);
   if (result.status !== 200) {
     const body = result.json as { error?: string };
@@ -318,11 +407,62 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
   await sendMessage(cfg, chatId, `Salvo! ✅\n\n${formatExpense(expense)}`);
 }
 
-// --- Entrada do webhook -------------------------------------------------------
-function isAllowed(cfg: BotConfig, chatId: number): boolean {
-  return String(chatId) === cfg.chatId;
+// --- Vínculo: /vincular CÓDIGO ----------------------------------------------
+async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): Promise<void> {
+  if (!code) {
+    await sendMessage(cfg, chatId, "Use: /vincular CÓDIGO\n\nGere o código no app, na aba Conta > Vincular Telegram. O código vale 10 minutos.");
+    return;
+  }
+  let link: TelegramLink;
+  try {
+    link = await consumeTelegramLinkCode(code.trim().toUpperCase());
+  } catch {
+    await sendMessage(cfg, chatId, "Código inválido ou expirado. Gere um código novo no app (Conta > Vincular Telegram) e tente de novo.");
+    return;
+  }
+  let refreshToken: string;
+  try {
+    refreshToken = decryptRefreshToken(cfg.botLinkSecret, link.refreshTokenEnc);
+  } catch {
+    await sendMessage(cfg, chatId, "Não consegui ler o vínculo. Gere um código novo no app e tente de novo.");
+    return;
+  }
+  // Renova o JWT com o token do código e grava o vínculo deste chat.
+  // Se o Supabase rotacionar o refresh token, guarda o novo.
+  let entry;
+  try {
+    entry = await refreshJwt(cfg, chatId, link.userId, refreshToken);
+  } catch (err) {
+    await sendMessage(cfg, chatId, err instanceof Error ? err.message : "Não consegui renovar o login.");
+    return;
+  }
+  const authed = createClient(supabaseUrl(), supabaseAnonKey(), {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: { headers: { Authorization: `Bearer ${entry.token}` } },
+  });
+  const { error } = await authed.from("telegram_links").upsert(
+    {
+      chat_id: chatId,
+      user_id: link.userId,
+      refresh_token_enc: encryptRefreshToken(cfg.botLinkSecret, entry.refreshToken),
+    },
+    { onConflict: "chat_id" }
+  );
+  if (error) {
+    console.error("Falha ao gravar telegram_links:", error.message);
+    await sendMessage(cfg, chatId, "Vinculei, mas não consegui gravar o vínculo. Tente novamente.");
+    return;
+  }
+  await sendMessage(
+    cfg,
+    chatId,
+    "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”.\n" +
+      "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
+      "Comandos: /uso — seu uso de IA no mês."
+  );
 }
 
+// --- Entrada do webhook -------------------------------------------------------
 /**
  * Processa um update do Telegram. A rota valida o secret do webhook
  * antes de chamar esta função. Erros de configuração/login devolvem
@@ -335,11 +475,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   if (update.callback_query) {
     const query = update.callback_query;
     const chatId = query.message?.chat.id;
-    if (chatId === undefined || !isAllowed(cfg, chatId)) return;
+    if (chatId === undefined) return;
     try {
-      const jwt = await getJwt(cfg);
-      const auth = await authenticate(authHeader(jwt));
-      await handleCallback(cfg, auth, jwt, query);
+      const linked = await getLinkedAuth(cfg, chatId);
+      if (!linked) return; // sem vínculo, não há o que confirmar.
+      await handleCallback(cfg, linked.auth, linked.jwt, query);
     } catch (err) {
       console.error("Erro no callback_query:", err instanceof Error ? err.message : err);
     }
@@ -349,17 +489,26 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   const msg = update.message;
   if (!msg) return;
   const chatId = msg.chat.id;
-  if (!isAllowed(cfg, chatId)) {
-    if (msg.text === "/start") {
-      await sendMessage(cfg, chatId, "Este bot é privado e só responde ao dono.").catch(() => undefined);
-    }
-    return;
-  }
 
   const text = msg.text ?? "";
   const command = text.startsWith("/") ? text.split(" ")[0].split("@")[0] : "";
 
   try {
+    // /vincular funciona sem vínculo prévio — é ele que cria o vínculo.
+    if (command === "/vincular") {
+      const code = text.split(/\s+/)[1] ?? "";
+      await handleLinkCommand(cfg, chatId, code);
+      return;
+    }
+
+    const linked = await getLinkedAuth(cfg, chatId);
+    if (!linked) {
+      // Chat sem vínculo: só explica como vincular (não processa gastos).
+      await sendMessage(cfg, chatId, `Este bot é só para pessoas autorizadas.\n\n${LINK_INSTRUCTIONS}`).catch(() => undefined);
+      return;
+    }
+    const { jwt, auth } = linked;
+
     if (command === "/start") {
       await sendMessage(
         cfg,
@@ -378,9 +527,6 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       );
       return;
     }
-
-    const jwt = await getJwt(cfg);
-    const auth = await authenticate(authHeader(jwt));
 
     if (command === "/uso") {
       await handleUsageCommand(cfg, auth, chatId);
