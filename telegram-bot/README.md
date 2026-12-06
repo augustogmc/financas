@@ -4,6 +4,18 @@ Entende gastos por **texto, foto ou voz** com o Gemini, pede confirmação
 e salva pelo back-end (JWT do usuário, RLS). O MCP **não** está no
 caminho: o bot chama `POST /api/transactions` no back-end direto.
 
+## Dois modos — mesmo fluxo
+
+| Modo | Onde | Como recebe | Rascunho aguardando confirmação | Freio diário |
+| --- | --- | --- | --- | --- |
+| **Webhook (padrão, v1.3)** | Vercel Functions (`src/app/api/telegram/webhook`) | `POST /api/telegram/webhook` do Telegram | Tabela `telegram_pending` (migração 0004), expira em 30 min | Linhas de `ai_usage` criadas hoje |
+| **Polling (local)** | `telegram-bot/` na sua máquina | Polling na Bot API | Memória (Map) | Arquivo `data/daily-usage.json` |
+
+A lógica é a mesma nos dois modos (mesmo prompt do Gemini, mesmas
+categorias, mesma confirmação com botões, mesmo registro de uso).
+Só muda o transporte e onde o rascunho e o contador vivem — porque
+função serverless não tem memória nem disco persistente entre chamadas.
+
 ## Como funciona
 
 ```
@@ -30,8 +42,9 @@ saída e custo **estimado** em USD (preços de referência em
 `src/pricing.ts` — confira no Google AI Studio, preço e modelo mudam).
 
 Freios, nesta ordem:
-1. **Limite diário** (`AI_DAILY_LIMIT`, padrão 20/dia por usuário),
-   contado pelo bot em `data/daily-usage.json` (fora do git).
+1. **Limite diário** (`AI_DAILY_LIMIT`, padrão 20/dia por usuário):
+   no webhook, conta as linhas de `ai_usage` criadas hoje; no polling
+   local, é contado pelo bot em `data/daily-usage.json` (fora do git).
 2. **Teto mensal** (`AI_MONTHLY_CAP_USD`, padrão US$ 1,00): antes de
    chamar o Gemini, o bot consulta `GET /api/ai-usage` do mês e recusa
    educadamente se o teto foi atingido. O back-end impõe o mesmo teto
@@ -58,7 +71,9 @@ Pré-requisitos:
 - **Gemini:** chave em [Google AI Studio](https://aistudio.google.com)
   (plano gratuito, sem cartão), em `GEMINI_API_KEY`.
 - **Back-end rodando:** `cd ../backend && npm run dev` (porta 3002),
-  com a migração `0003_ai_usage.sql` já aplicada no Supabase.
+  com as migrações `0003_ai_usage.sql` e `0004_telegram_pending.sql` já
+  aplicadas no Supabase. (No modo webhook, o back-end é o serverless da
+  Vercel — este passo só vale para validar local.)
 - **Vínculo com o usuário do app** (abaixo).
 
 ### Vínculo (uma vez)
@@ -101,13 +116,22 @@ URL pública HTTPS); sem ela, usa polling.
 5. Envie `/uso` — deve mostrar 1 leitura e o custo estimado do mês.
 6. Envie uma foto de nota e um áudio com um gasto e repita 3–5.
 
-## Hospedagem (ainda não decidida)
+## Hospedagem (v1.3: Vercel, plano Hobby gratuito)
 
-O bot valida local primeiro. Para ficar online 24h ele precisa de um
-serviço sempre ligado (ou webhook) — mesma decisão pendente do
-back-end. Ele **não** está no `render.yaml` de propósito: a hospedagem
-do back-end + bot ainda não foi decidida (o Render exige cartão mesmo
-no plano free; o Augusto não quis cadastrar).
+O padrão é o webhook serverless na Vercel — sem serviço dedicado e sem
+dormir. Passos (detalhes no `README.md` principal, seção 3):
+1. Configure as envs do bot na Vercel (Production), incluindo
+   `TELEGRAM_WEBHOOK_SECRET` (segredo longo, inventado por você) e
+   `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` (gerado pelo `npm run link`).
+2. Faça o deploy (push para o `main` redeploya sozinho).
+3. Registre o webhook com `setWebhook` para
+   `https://financas-xi-beryl.vercel.app/api/telegram/webhook`, com o
+   mesmo `secret_token`. Sem o segredo certo, o webhook recusa tudo
+   com 401 — é a proteção contra gasto falso se passando pelo Telegram.
+
+O modo polling local continua existindo para validar sem deploy.
+O `render.yaml` ficou como alternativa legada (o Render exige cartão
+mesmo no plano free; o Augusto não quis cadastrar).
 
 ## Segurança
 

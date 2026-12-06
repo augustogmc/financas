@@ -85,3 +85,19 @@ export function formatExpense(expense: ParsedExpense): string {
 export function expenseCategoriesForPrompt(): string {
   return `Despesas: ${DEFAULT_CATEGORIES.join(", ")}. Receitas: ${INCOME_CATEGORIES.join(", ")}.`;
 }
+
+/**
+ * Prompt enviado ao Gemini para extrair o gasto. Fonte única do prompt:
+ * o bot de polling (telegram-bot/src/index.ts) e o webhook serverless
+ * (src/lib/server/telegramBot.ts) usam esta mesma função.
+ */
+export function geminiPrompt(today: string): string {
+  return [
+    "Você extrai gastos e receitas de uma mensagem, foto de nota/cupom ou áudio, em português.",
+    "Responda SOMENTE com um JSON, sem texto ao redor:",
+    '{"type": "receita" | "despesa", "description": "texto curto", "amount": 123.45, "category": "uma das categorias", "date": "AAAA-MM-DD"}',
+    expenseCategoriesForPrompt(),
+    `Hoje é ${today}. Se a data não estiver informada, use hoje.`,
+    "Se não houver valor, devolva amount 0.",
+  ].join("\n");
+}

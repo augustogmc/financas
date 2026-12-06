@@ -1,3 +1,7 @@
+# ALTERNATIVA LEGADA (v1.3): desde a v1.3 o padrão é back-end e bot como
+# funções serverless na Vercel (plano Hobby, gratuito) — nada é deployado
+# por aqui. Este arquivo fica guardado caso um dia se queira voltar a
+# hospedar o back-end Express fora da Vercel.
 # Deploy gratuito no Render (plano free) — back-end do Gerenciamento Financeiro.
 # Desde a v1.2 o MCP NÃO é mais hospedado por padrão: ele é só um adaptador
 # opcional (mcp-server/) e nada no caminho crítico depende dele. O fluxo é

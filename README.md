@@ -6,7 +6,10 @@ com RLS), e um **bot do Telegram** que entende gastos por texto, foto ou voz
 com o Gemini e salva pelo **back-end** — nunca direto no Supabase. Desde a
 v1.2, **o MCP está fora do caminho crítico**: ele continua no repo como
 adaptador opcional para clientes de IA compatíveis com o protocolo, e
-**toda ação do bot é auditável** (tabela `audit_logs`).
+**toda ação do bot é auditável** (tabela `audit_logs`). Desde a v1.3,
+**back-end e bot rodam como funções serverless na Vercel** (plano Hobby,
+gratuito): o back-end são rotas de API do Next.js e o bot é um webhook em
+`/api/telegram/webhook` — sem servidor dedicado e sem dormir.
 
 > **Regra de segurança deste projeto:** nenhum cliente de IA recebe a chave
 > `service_role`, a senha do Postgres ou acesso direto ao banco. O bot e o
@@ -16,7 +19,7 @@ adaptador opcional para clientes de IA compatíveis com o protocolo, e
 > auditoria por chamada — inclusive quando a operação falha. Usuários
 > diferentes, cada um com seu login, nunca veem os dados uns dos outros.
 
-## Arquitetura (texto) — v1.2
+## Arquitetura (texto) — v1.3
 
 ```
 Usuário (navegador)
@@ -28,10 +31,12 @@ Usuário (navegador)
                a auditoria cobre só ações via back-end)
 
 Usuário (Telegram)
-  └─> Bot do Telegram (texto / foto / voz)
+  └─> Bot do Telegram via webhook (POST /api/telegram/webhook)
+        ├─> Valida X-Telegram-Bot-Api-Secret-Token (sem ele, 401)
         ├─> Gemini (extrai o gasto como JSON; custo medido em ai_usage)
-        ├─> Confirmação com botões inline (só salva após Confirmar)
-        └─> Backend (Express, POST /api/transactions, JWT do usuário)
+        ├─> Confirmação com botões inline (rascunho em telegram_pending,
+        │   só salva após Confirmar; expira em 30 minutos)
+        └─> Back-end serverless (rotas src/app/api/*, JWT do usuário)
               │  Valida o JWT de novo, valida os dados (zod),
               │  grava UMA linha em audit_logs por chamada (sucesso ou erro)
               └─> Supabase PostgREST (chave anon + JWT do usuário)
@@ -41,7 +46,7 @@ IA cliente compatível com MCP (Claude Desktop, etc.) — OPCIONAL
   └─> Servidor MCP (Streamable HTTP, POST /mcp)
         │  Header obrigatório: Authorization: Bearer <JWT do usuário>
         │  O MCP valida o JWT e repassa o MESMO JWT ao backend
-        └─> Backend (mesmos endpoints acima)
+        └─> Back-end (mesmos endpoints acima)
 
 Nenhum cliente tem: service_role, senha do Postgres, URL interna do banco,
 acesso ao Dashboard do Supabase, nem acesso direto às tabelas.
@@ -52,9 +57,11 @@ acesso ao Dashboard do Supabase, nem acesso direto às tabelas.
 | Parte | Onde roda | O que faz |
 | --- | --- | --- |
 | Frontend (`src/`, Next.js App Router + TypeScript) | Vercel | Resumo, Lançamentos, Orçamentos, Metas, Auditoria (leitura); login Supabase Auth |
-| Banco (`supabase/migrations/0001_init.sql`, `0002_audit.sql`, `0003_ai_usage.sql`) | Supabase | `profiles`, `transactions`, `budgets`, `goals`, `audit_logs` e `ai_usage`, com RLS |
-| Backend (`backend/`, TypeScript + Express) | Railway / Fly.io / Render / VPS | Valida JWT e dados, executa as operações no Supabase com o JWT do usuário, grava auditoria e medição de custo de IA |
-| Bot do Telegram (`telegram-bot/`, TypeScript) | Local (validação) / host a decidir | Entende gastos por texto, foto ou voz (Gemini), pede confirmação e salva pelo backend |
+| Banco (`supabase/migrations/0001_init.sql` a `0004_telegram_pending.sql`) | Supabase | `profiles`, `transactions`, `budgets`, `goals`, `audit_logs`, `ai_usage` e `telegram_pending`, com RLS |
+| Backend (`src/app/api/*`, núcleo em `src/lib/server/backend.ts`) | Vercel Functions | Valida JWT e dados, executa as operações no Supabase com o JWT do usuário, grava auditoria e medição de custo de IA |
+| Bot do Telegram (webhook `src/app/api/telegram/webhook`, lógica em `src/lib/server/telegramBot.ts`) | Vercel Functions | Entende gastos por texto, foto ou voz (Gemini), pede confirmação e salva pelo backend |
+| Backend Express (`backend/`) — modo local | Local (`:3002`) | Mesmo núcleo do backend serverless, como servidor Express, para validação local |
+| Bot polling (`telegram-bot/`) — modo local | Local | Mesmo fluxo do webhook, com polling e contador diário em arquivo, para validação local |
 | MCP (`mcp-server/`, TypeScript) — opcional | Não hospedado por padrão | 8 ferramentas MCP, autenticadas por JWT; só chama o backend |
 
 ### Funcionalidades (iguais às do artefato original)
@@ -79,25 +86,37 @@ acesso ao Dashboard do Supabase, nem acesso direto às tabelas.
 ```
 financas-vercel-supabase-mcp/
 ├── README.md
-├── package.json / next.config.mjs / tsconfig.json   # frontend Next.js
-├── .env.example                                     # placeholders do frontend
+├── package.json / next.config.mjs / tsconfig.json   # frontend Next.js + funções serverless
+├── .env.example                                     # placeholders (Vercel: todas as envs)
 ├── src/
 │   ├── app/
 │   │   ├── layout.tsx / globals.css / page.tsx      # home = painel (exige login)
-│   │   └── login/page.tsx                           # login / criar conta
+│   │   ├── login/page.tsx                           # login / criar conta
+│   │   └── api/                                     # BACK-END SERVERLESS (v1.3)
+│   │       ├── health/route.ts                      # GET /api/health (sem auth)
+│   │       ├── month-data/route.ts                  # POST /api/month-data
+│   │       ├── transactions/route.ts + [id]/route.ts
+│   │       ├── budgets/route.ts + [id]/route.ts
+│   │       ├── goals/route.ts + [id]/route.ts
+│   │       ├── ai-usage/route.ts                    # GET + POST /api/ai-usage
+│   │       └── telegram/webhook/route.ts            # POST /api/telegram/webhook
 │   ├── components/Dashboard.tsx                     # Resumo, Lançamentos, Orçamentos, Metas, Auditoria
 │   └── lib/
 │       ├── supabase.ts   # cliente Supabase (SÓ anon key)
 │       ├── types.ts / format.ts / categories.ts
+│       └── server/
+│           ├── backend.ts    # NÚCLEO do back-end: JWT, RLS, auditoria, ai_usage, telegram_pending
+│           └── telegramBot.ts # lógica do bot webhook: Gemini, confirmação, JWT renovado
 ├── supabase/
 │   ├── migrations/0001_init.sql                     # tabelas + RLS + trigger de profiles
 │   ├── migrations/0002_audit.sql                    # audit_logs + RLS (append-only)
 │   ├── migrations/0003_ai_usage.sql                 # ai_usage + RLS (append-only)
+│   ├── migrations/0004_telegram_pending.sql         # telegram_pending + RLS (rascunhos do webhook)
 │   └── seed.sql                                     # vazio, de propósito
-├── backend/
+├── backend/                                         # MODO LOCAL (Express, mesmo núcleo)
 │   ├── package.json / tsconfig.json / Dockerfile / .env.example
-│   └── src/index.ts                                 # API do bot (e do MCP opcional) + auditoria + medição de IA
-├── telegram-bot/
+│   └── src/index.ts                                 # adaptador fino sobre src/lib/server/backend.ts
+├── telegram-bot/                                    # MODO LOCAL (polling, mesmo fluxo)
 │   ├── package.json / tsconfig.json / Dockerfile / .env.example / README.md
 │   ├── src/index.ts                                 # bot (polling ou webhook)
 │   ├── src/link.ts                                  # vínculo: login e refresh token cifrado
@@ -144,11 +163,14 @@ Regras:
 3. Vá em **SQL Editor > New query**, cole o conteúdo de
    `supabase/migrations/0001_init.sql` e rode; depois cole o de
    `supabase/migrations/0002_audit.sql` e rode; depois o de
-   `supabase/migrations/0003_ai_usage.sql` e rode. A primeira cria as tabelas
+   `supabase/migrations/0003_ai_usage.sql` e rode; depois o de
+   `supabase/migrations/0004_telegram_pending.sql` e rode. A primeira cria as tabelas
    de dados, ativa o RLS, cria as políticas `auth.uid() = user_id` e a
    trigger que cria o `profiles` de cada usuário no cadastro. A segunda
    cria `audit_logs` com RLS append-only. A terceira cria `ai_usage`
-   (medição de custo de IA por usuário) com RLS append-only.
+   (medição de custo de IA por usuário) com RLS append-only. A quarta
+   cria `telegram_pending` (rascunhos aguardando confirmação no webhook)
+   com RLS próprio.
    - Alternativa com CLI: `supabase link --project-ref SEU-PROJETO` e
      `supabase db push` (os arquivos já estão em `supabase/migrations/`).
 4. Copie em **Settings > API**: a **Project URL** e a **anon public key**.
@@ -161,12 +183,21 @@ Regras:
 2. Na Vercel (**Add New > Project**), importe o repositório. Framework
    Preset: **Next.js**. Root Directory: a raiz deste projeto
    (se o repositório tiver mais coisas, aponte para esta pasta).
-3. Em **Environment Variables**, defina (valores de exemplo em
-   `.env.example` — use os reais do seu projeto Supabase):
-   - `NEXT_PUBLIC_SUPABASE_URL` — ex.: `https://SEU-PROJETO.supabase.co`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` — a chave **anon** do Supabase
+3. Em **Environment Variables** (Production), defina as variáveis da
+   tabela de **Variáveis de ambiente** no fim deste README (valores de
+   exemplo em `.env.example` — use os reais):
+   - `NEXT_PUBLIC_SUPABASE_URL` e `NEXT_PUBLIC_SUPABASE_ANON_KEY` — frontend
+   - `SUPABASE_URL` e `SUPABASE_ANON_KEY` — back-end serverless (mesmos valores)
+   - `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+     `TELEGRAM_WEBHOOK_SECRET`, `BOT_LINK_SECRET`,
+     `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` — bot webhook (segredos: marque
+     como Sensitive; nunca use `NEXT_PUBLIC_` nelas)
+   - `GEMINI_MODEL`, `AI_MONTHLY_CAP_USD`, `AI_DAILY_LIMIT` — opcionais
+     (têm padrão: `gemini-2.5-flash`, `1.00`, `20`)
    - `NEXT_PUBLIC_MCP_URL` — (opcional) a URL pública do seu MCP,
      ex.: `https://seu-mcp.exemplo.com/mcp`
+   **NUNCA** defina `SUPABASE_SERVICE_ROLE_KEY`: com ela definida, o
+   back-end recusa qualquer chamada (fail-closed).
 4. Deploy. Depois, crie sua conta na tela de login (e uma conta por usuário
    — cada login é um perfil isolado pelo RLS).
 5. Local, para testar antes: `cp .env.example .env.local`, preencha,
@@ -174,29 +205,81 @@ Regras:
 
 > O frontend não tem backend próprio: ele fala direto com o Supabase usando
 > a chave anon + o JWT do usuário. O isolamento é do RLS, não de esconder
-> a chave anon (ela é pública por desenho do Supabase).
+> a chave anon (ela é pública por desenho do Supabase). Já o back-end
+> serverless (`src/app/api/*`) é parte do mesmo deploy: não há outro
+> serviço para subir.
 
-## 3. Deploy do backend (e do servidor MCP, opcional)
+## 3. Back-end e bot como funções serverless na Vercel (padrão, v1.3)
 
-O backend é um servidor HTTP longo e **não** roda na Vercel junto com o
-frontend. Hospede-o num serviço de containers ou Node, por exemplo
-Railway, Fly.io, Render ou uma VPS. O bot do Telegram chama o backend
-pela variável `BACKEND_URL`; o MCP (opcional) também.
+Desde a v1.3, back-end e bot rodam no mesmo projeto Vercel do frontend,
+como funções serverless — sem servidor dedicado, sem dormir e sem custo
+extra no plano Hobby. Limites do Hobby (plano gratuito, só uso pessoal
+não comercial): 1M de invocações de função/mês, 4h de CPU ativa/mês,
+360 GB-horas de memória provisionada/mês e no máximo 300s por chamada.
+Cada rota define seu próprio `maxDuration` (60s nas rotas de dados,
+120s no webhook) — não há `vercel.json`, o limite é por rota, como a
+Vercel documenta para o App Router.
 
-### Backend (porta padrão 3002)
+### Back-end (rotas `src/app/api/*`)
+
+O núcleo compartilhado (`src/lib/server/backend.ts`) é o mesmo usado
+pelo servidor Express local: valida o JWT com `supabase.auth.getUser`,
+executa com o mesmo JWT (RLS), grava `audit_logs` por chamada
+autenticada (inclusive erros) e impõe o teto de `ai_usage` (429).
+Sem JWT válido, as rotas devolvem 401.
+
+Teste de saúde (não precisa de auth):
 
 ```bash
-cd backend
-# variáveis de ambiente do serviço (nunca no código, nunca no git):
-#   SUPABASE_URL=https://SEU-PROJETO.supabase.co
-#   SUPABASE_ANON_KEY=<sua chave anon>
-#   PORT=3002
-# NÃO defina SUPABASE_SERVICE_ROLE_KEY — o backend recusa iniciar com ela.
-docker build -t financas-backend .
-docker run -p 3002:3002 -e SUPABASE_URL=... -e SUPABASE_ANON_KEY=... financas-backend
+curl https://financas-xi-beryl.vercel.app/api/health
+# {"ok":true,"service":"financas-backend","version":"1.3.0","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
-Sem Docker:
+### Bot do Telegram (webhook `POST /api/telegram/webhook`)
+
+O bot NÃO usa polling na Vercel. O Telegram chama o webhook a cada
+mensagem ou botão clicado. A rota valida o header
+`X-Telegram-Bot-Api-Secret-Token` contra `TELEGRAM_WEBHOOK_SECRET`:
+sem o segredo (ou divergente), recusa tudo com 401. O fluxo é o mesmo
+do bot local — Gemini, confirmação com botões inline, JWT renovado do
+vínculo — mas o rascunho aguardando confirmação fica na tabela
+`telegram_pending` (migração 0004), porque o webhook não tem memória
+entre invocações, e o freio diário conta as linhas de `ai_usage` do dia
+(em vez de arquivo local).
+
+Para registrar o webhook (uma vez, depois do deploy com as envs):
+
+```bash
+# Gere um segredo longo e aleatório e use o MESMO valor em
+# TELEGRAM_WEBHOOK_SECRET (Vercel) e no secret_token abaixo.
+curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+  -X POST -H "Content-Type: application/json" \
+  -d '{"url": "https://financas-xi-beryl.vercel.app/api/telegram/webhook", "secret_token": "<TELEGRAM_WEBHOOK_SECRET>", "allowed_updates": ["message", "callback_query"]}'
+# Resposta esperada: {"ok":true,"result":true,"description":"Webhook was set"}
+```
+
+Para conferir (sem expor o token no terminal, prefira o getWebhookInfo
+via navegador ou script):
+
+```bash
+curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
+# Deve mostrar "url": "https://financas-xi-beryl.vercel.app/api/telegram/webhook"
+# e "has_custom_certificate": false. Se "pending_update_count" crescer,
+# o webhook está devolvendo erro — veja os logs na Vercel.
+```
+
+Para desligar o webhook (e voltar ao polling local):
+
+```bash
+curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/deleteWebhook?drop_pending_updates=true"
+```
+
+### Backend Express local (porta 3002) — modo local, mesmo núcleo
+
+O servidor `backend/` continua existindo para validação local: é um
+adaptador fino sobre o mesmo núcleo (`src/lib/server/backend.ts`).
+O build compila o núcleo junto (`dist/backend/src/index.js` — o
+`npm start` já aponta para lá).
 
 ```bash
 cd backend
@@ -206,12 +289,11 @@ npm run build
 npm start                    # ouça em http://localhost:3002
 ```
 
-Teste de saúde (não precisa de auth):
-
-```bash
-curl https://seu-backend.exemplo.com/health
-# {"ok":true,"service":"financas-backend","version":"1.2.0","audit":"audit_logs","aiUsage":"ai_usage"}
-```
+> **Importante:** o back-end serverless só deve ser chamado pelo bot do
+> Telegram e, opcionalmente, pelo MCP. Não publique a URL do backend no
+> frontend nem a entregue a uma IA — um cliente de IA só recebe a URL do
+> MCP. As rotas exigem JWT válido de qualquer jeito (RLS + auditoria),
+> mas fora do desenho aprovado elas não devem ser chamadas direto.
 
 ### MCP (porta padrão 3001) — adaptador opcional desde a v1.2
 
@@ -249,21 +331,21 @@ curl https://seu-mcp.exemplo.com/health
 # {"ok":true,"service":"financas-mcp","version":"1.1.0","protocol":"2025-06-18","backend":"https://seu-backend.exemplo.com"}
 ```
 
-> **Importante:** o backend só deve ser chamado pelo bot do Telegram e,
-> opcionalmente, pelo MCP. Não publique a URL do backend no frontend nem
-> a entregue a uma IA — um cliente de IA só recebe a URL do MCP. Se o
-> backend ficar público, qualquer pessoa com um JWT válido poderia
-> chamá-lo direto (ainda assim protegida pelo RLS e pela auditoria, mas
-> fora do desenho aprovado). Prefira deixá-lo numa rede privada / só
-> acessível pelo host do bot (e do MCP, se houver).
+O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
+URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
+final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3)
 
-O bot (`telegram-bot/`, detalhes e setup no `telegram-bot/README.md`)
-entende gastos por texto, foto ou voz com o Gemini, mostra o que
+O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
 o back-end direto (`POST /api/transactions`, com o JWT do usuário) —
-o MCP não está no caminho.
+o MCP não está no caminho. Dois modos, mesmo fluxo (detalhes e setup no
+`telegram-bot/README.md`):
+- **Webhook na Vercel (padrão, v1.3):** `POST /api/telegram/webhook`,
+  sem polling, rascunho em `telegram_pending` (migração 0004).
+- **Polling local (`telegram-bot/`):** para validação local, rascunho em
+  memória e contador diário em arquivo.
 
 ### Medição de custo
 
@@ -275,8 +357,9 @@ só o próprio usuário vê e insere as suas linhas.
 
 Freios, nesta ordem:
 
-1. **Limite diário** (`AI_DAILY_LIMIT`, padrão 20/dia por usuário),
-   contado pelo bot em arquivo local.
+1. **Limite diário** (`AI_DAILY_LIMIT`, padrão 20/dia por usuário):
+   no webhook, conta as linhas de `ai_usage` criadas hoje; no polling
+   local, é contado pelo bot em arquivo local.
 2. **Teto mensal** (`AI_MONTHLY_CAP_USD`, padrão US$ 1,00): antes de
    chamar o Gemini, o bot consulta `GET /api/ai-usage` do mês e recusa
    se o teto foi atingido. O back-end impõe o mesmo teto em
@@ -384,15 +467,18 @@ Os endpoints do backend estão listados na seção 4.
 
 ## 6. RLS e auditoria — como foi desenhado e como verificar
 
-Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql` e
-`0003_ai_usage.sql`):
+Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql`,
+`0003_ai_usage.sql` e `0004_telegram_pending.sql`):
 
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` em `profiles`,
-  `transactions`, `budgets`, `goals`, `audit_logs` e `ai_usage`.
+  `transactions`, `budgets`, `goals`, `audit_logs`, `ai_usage` e
+  `telegram_pending`.
 - Políticas `SELECT / INSERT / UPDATE / DELETE` com
   `auth.uid() = user_id` (e `auth.uid() = id` em `profiles`).
 - Em `audit_logs` e `ai_usage`, só `SELECT` e `INSERT` próprios — sem
-  update/delete, para o log e a medição serem imutáveis.
+  update/delete, para o log e a medição serem imutáveis. Em
+  `telegram_pending`, `SELECT`/`INSERT`/`DELETE` próprios — sem update;
+  o rascunho é consumido (apagado) ao confirmar, cancelar ou expirar.
 - Sem política, o Postgres nega tudo — inclusive para a chave anon sem JWT.
 - Frontend, backend, bot e MCP usam **só a anon key + JWT do usuário**;
   nada usa `service_role`, então nada consegue contornar o RLS por acidente.
@@ -425,6 +511,11 @@ Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql` e
    JWT de A deve mostrar 1 chamada e custo > 0; com o JWT de B, as
    chamadas devem ser 0. No SQL Editor, tente `delete from ai_usage;`
    como usuário comum — deve ser negado (sem política de delete).
+8. **Webhook:** `POST /api/telegram/webhook` sem o header
+   `X-Telegram-Bot-Api-Secret-Token` (ou com valor errado) deve dar
+   `401` — e nenhuma mensagem deve chegar ao bot. Com o secret certo e
+   o webhook registrado, envie um gasto ao bot e confirme: o lançamento
+   deve aparecer no app e a linha em `audit_logs`.
 
 > O RLS, a auditoria e a medição de IA não foram testados contra um
 > projeto Supabase real neste ambiente (não havia credenciais do Augusto
@@ -439,18 +530,19 @@ Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql` e
 | `NEXT_PUBLIC_SUPABASE_URL` | Vercel (frontend) | `https://SEU-PROJETO.supabase.co` |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Vercel (frontend) | chave **anon** do Supabase |
 | `NEXT_PUBLIC_MCP_URL` | Vercel (frontend, opcional) | `https://seu-mcp.exemplo.com/mcp` |
-| `SUPABASE_URL` | Backend, bot e servidor MCP | `https://SEU-PROJETO.supabase.co` |
-| `SUPABASE_ANON_KEY` | Backend, bot e servidor MCP | chave **anon** do Supabase |
-| `BACKEND_URL` | Bot e servidor MCP | URL do backend, ex.: `https://seu-backend.exemplo.com` (sem barra no final) |
-| `AI_MONTHLY_CAP_USD` | Backend e bot | Teto mensal de custo de IA por usuário, em USD (padrão 1.00) |
-| `TELEGRAM_BOT_TOKEN` | Bot | Token do @BotFather |
-| `TELEGRAM_CHAT_ID` | Bot | Chat autorizado (só ele é atendido) |
-| `GEMINI_API_KEY` | Bot | Chave do Google AI Studio (plano gratuito) |
-| `GEMINI_MODEL` | Bot | Modelo, padrão `gemini-2.5-flash` |
-| `BOT_LINK_SECRET` | Bot | Segredo para cifrar o refresh token do vínculo |
-| `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` | Bot | Refresh token cifrado, gerado por `npm run link` |
-| `AI_DAILY_LIMIT` | Bot | Limite diário de leituras de IA por usuário (padrão 20) |
-| `PORT` | Backend / bot / servidor MCP | `3002` (backend) / `8443` (bot, só webhook) / `3001` (MCP) |
+| `SUPABASE_URL` | Vercel (back-end serverless) e modo local | `https://SEU-PROJETO.supabase.co` |
+| `SUPABASE_ANON_KEY` | Vercel (back-end serverless) e modo local | chave **anon** do Supabase |
+| `TELEGRAM_BOT_TOKEN` | Vercel (webhook) e bot local | Token do @BotFather |
+| `TELEGRAM_CHAT_ID` | Vercel (webhook) e bot local | Chat autorizado (só ele é atendido) |
+| `TELEGRAM_WEBHOOK_SECRET` | Vercel (webhook) | Segredo do webhook (mesmo do `setWebhook`) |
+| `GEMINI_API_KEY` | Vercel (webhook) e bot local | Chave do Google AI Studio (plano gratuito) |
+| `GEMINI_MODEL` | Vercel (webhook) e bot local | Modelo, padrão `gemini-2.5-flash` |
+| `BOT_LINK_SECRET` | Vercel (webhook) e bot local | Segredo para cifrar o refresh token do vínculo |
+| `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` | Vercel (webhook) e bot local | Refresh token cifrado, gerado por `npm run link` |
+| `AI_MONTHLY_CAP_USD` | Vercel (webhook + back-end) e modo local | Teto mensal de custo de IA por usuário, em USD (padrão 1.00) |
+| `AI_DAILY_LIMIT` | Vercel (webhook) e bot local | Limite diário de leituras de IA por usuário (padrão 20) |
+| `BACKEND_URL` | Bot local e servidor MCP | URL do backend, ex.: `http://localhost:3002` local ou `https://financas-xi-beryl.vercel.app` (sem barra no final) |
+| `PORT` | Modo local | `3002` (backend Express) / `8443` (bot webhook local) / `3001` (MCP) |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Ninguém** | **Não definir em lugar nenhum** |
 
 ## Desenvolvimento local
@@ -495,17 +587,24 @@ frontend (`:3000`). O MCP (`:3001`) só entra se for usar um cliente MCP.
 
 ## O que ainda falta do lado do Augusto
 
-- Rodar a migração `0003_ai_usage.sql` no Supabase real (projeto
-  `financas`) — as migrações `0001` e `0002` já foram aplicadas, e o
-  frontend já está na Vercel.
-- Criar o bot no `@BotFather`, gerar a chave do Gemini no AI Studio e
-  vincular o Telegram com `npm run link` (ver `telegram-bot/README.md`).
-- Validar local: bot + back-end contra o Supabase real, e rodar a
-  verificação de RLS, auditoria e custo de IA da seção 6 antes de lançar
-  dados reais.
-- Decidir a hospedagem do back-end + bot (Railway/Fly.io/Render/VPS).
-  O Render exige cartão de crédito para verificar a identidade mesmo no
-  plano free, e o Augusto já decidiu que não quer cadastrar cartão —
-  o `render.yaml` só define o back-end, sem MCP e sem bot.
+- Rodar a migração `0004_telegram_pending.sql` no Supabase real
+  (projeto `financas`) — as migrações `0001`, `0002` e `0003` já foram
+  aplicadas, e o frontend já está na Vercel.
+- Configurar as variáveis de ambiente da seção 2 na Vercel (Production),
+  incluindo os segredos do bot (`TELEGRAM_BOT_TOKEN`,
+  `TELEGRAM_WEBHOOK_SECRET`, `BOT_LINK_SECRET`,
+  `TELEGRAM_LINKED_REFRESH_TOKEN_ENC`, `GEMINI_API_KEY`).
+- Registrar o webhook do Telegram (seção 3) apontando para
+  `https://financas-xi-beryl.vercel.app/api/telegram/webhook`.
+- Deploy: o deploy acontece sozinho ao subir o código para o GitHub
+  (a Vercel redeploya o `main`). Depois, validar fim a fim no Telegram
+  (enviar um gasto, confirmar, conferir no app) e rodar a verificação
+  de RLS, auditoria e custo de IA da seção 6 antes de lançar dados reais.
+
+Hospedagem decidida (v1.3): tudo na Vercel (plano Hobby, gratuito, só
+uso pessoal não comercial) + Supabase. O `render.yaml` ficou como
+alternativa legada: o Render exige cartão de crédito para verificar a
+identidade mesmo no plano free, e o Augusto já decidiu que não quer
+cadastrar cartão — nada é deployado por lá.
 
 Nenhuma credencial real está neste repositório — só placeholders.
