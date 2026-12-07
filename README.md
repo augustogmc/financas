@@ -25,7 +25,7 @@ app — sem mexer na Vercel a cada convite.
 > só pode consultar não consegue escrever, nem pelo app, nem pelo bot, nem
 > pelo MCP (o RLS e o back-end bloqueiam os dois lados).
 
-## Arquitetura (texto) — v1.4
+## Arquitetura (texto) — v1.5
 
 ```
 Usuário (navegador)
@@ -42,6 +42,9 @@ Usuário (Telegram)
         ├─> Valida X-Telegram-Bot-Api-Secret-Token (sem ele, 401)
         ├─> Resolve o vínculo do chat em telegram_links (sem vínculo,
         │   explica como vincular; /vincular CÓDIGO cria o vínculo)
+        ├─> Onboarding (v1.5): após /vincular, oferece configurar a
+        │   conta em 3 perguntas (renda, custos fixos, meta); estado em
+        │   telegram_onboarding; só salva no resumo, com auditoria
         ├─> Gemini (extrai o gasto como JSON; custo medido em ai_usage)
         ├─> Confirmação com botões inline (rascunho em telegram_pending,
         │   só salva após Confirmar; expira em 30 minutos)
@@ -193,7 +196,9 @@ Regras:
    `supabase/migrations/0002_audit.sql` e rode; depois o de
    `supabase/migrations/0003_ai_usage.sql` e rode; depois o de
    `supabase/migrations/0004_telegram_pending.sql` e rode; depois o de
-   `supabase/migrations/0005_households.sql` e rode. A primeira cria as tabelas
+   `supabase/migrations/0005_households.sql` e rode; depois o de
+   `supabase/migrations/0006_fix_link_functions.sql` e rode; depois o de
+   `supabase/migrations/0007_onboarding.sql` e rode. A primeira cria as tabelas
    de dados, ativa o RLS, cria as políticas `auth.uid() = user_id` e a
    trigger que cria o `profiles` de cada usuário no cadastro. A segunda
    cria `audit_logs` com RLS append-only. A terceira cria `ai_usage`
@@ -205,6 +210,11 @@ Regras:
    ao `audit_logs`, reescreve o RLS por casa e cria as funções de convite
    e vínculo. **Ordem de deploy da v1.4: aplique a 0005 ANTES de subir o
    código** — o back-end v1.4 exige `household_id` e as tabelas novas.
+   A sexta corrige as funções de vínculo do bot (0006). A sétima cria
+   `telegram_onboarding` (estado do onboarding por chat, com RLS próprio)
+   e `profiles.monthly_income` para o onboarding guiado (v1.5, abaixo).
+   **Ordem de deploy da v1.5: aplique a 0007 ANTES de subir o código** —
+   o webhook v1.5 lê/grava `telegram_onboarding` a cada mensagem do bot.
    - Alternativa com CLI: `supabase link --project-ref SEU-PROJETO` e
      `supabase db push` (os arquivos já estão em `supabase/migrations/`).
 4. Copie em **Settings > API**: a **Project URL** e a **anon public key**.
@@ -268,7 +278,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.4.0","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.5.0","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -386,7 +396,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -399,6 +409,51 @@ o MCP não está no caminho. Dois modos, mesmo fluxo (detalhes e setup no
 - **Polling local (`telegram-bot/`):** para validação local, rascunho em
   memória e contador diário em arquivo — **single-user legado** (vínculo
   por env, um usuário só).
+
+### Onboarding guiado (v1.5)
+
+Ao concluir o `/vincular`, o bot oferece: "Vamos configurar sua conta?
+Leva 1 minuto — só 3 perguntas." com os botões [Começar] [Depois].
+`/configurar` inicia ou refaz a qualquer momento; `/cancelar` aborta e
+apaga o estado. Comandos (`/uso`, `/ajuda`, `/configurar`, `/cancelar`)
+continuam funcionando no meio do fluxo.
+
+1. **Renda** — "Quanto você recebe por mês? Digite só o número
+   (ex.: 3500)." Botão [Pular]. Aceita `3500`, `3.500`, `3.500,00`,
+   `R$ 3.500,50` (`telegram-bot/src/parse.ts`, `parseAmount`).
+2. **Custos fixos** — teclado inline com Moradia, Contas, Mercado,
+   Transporte, Saúde, Educação, Assinaturas, Lazer e Outros: tocar
+   marca ✓ e o bot pergunta o valor daquele item. [Pronto ✅] e
+   [Não tenho custos fixos]. Categorias que a casa JÁ tem como limite
+   no mês atual não aparecem (o bot avisa o valor que encontrou).
+3. **Meta** — botões: Reserva de emergência, Viagem, Carro, Casa
+   própria, Outro (pede o nome), [Sem meta por enquanto]. Depois o valor
+   e o prazo (3, 6 ou 12 meses, ou sem prazo). Se a casa já tem meta(s),
+   o bot avisa e oferece [Criar outra meta] ou pular.
+4. **Resumo** — renda, cada custo, total, meta e "Sobra por mês"
+   (renda − custos; omitida se a renda foi pulada). Botões [Salvar tudo ✅]
+   [Refazer] [Cancelar]. **Nada é salvo antes da confirmação.**
+
+Salvamento (só no "Salvar tudo", via `saveOnboarding` em
+`src/lib/server/backend.ts`, uma chamada auditada com o JWT do usuário):
+`profiles.monthly_income` (renda é do usuário, não da casa), `budgets`
+do mês atual por categoria (upsert; se já existir, atualiza o valor) e
+`goals` (título, valor, prazo calculado, `saved_amount` 0).
+
+Estado: tabela `telegram_onboarding` (migração 0007) — uma linha por
+chat com o passo atual e as respostas em `jsonb`, RLS só para o próprio
+usuário; o bot lê/grava com o JWT do vínculo. A máquina de estados é
+pura e testável em `telegram-bot/src/onboarding.ts` (testes em
+`telegram-bot/tests/onboarding.test.ts`).
+
+Regras:
+- Quem só pode consultar (`can_add=false`) NÃO faz onboarding — o bot
+  responde explicando que só quem pode adicionar configura a conta.
+- Enquanto o onboarding está ativo, texto sem `/` responde à pergunta
+  atual (nunca é interpretado como gasto); foto/voz recebem o pedido
+  para concluir ou cancelar primeiro — o gasto não é perdido em silêncio.
+- Se já estiver tudo configurado (renda + limite no mês + meta),
+  `/configurar` avisa e oferece [Refazer tudo] ou [Sair].
 
 ### Medição de custo
 

@@ -73,7 +73,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 
-export const BACKEND_VERSION = "1.4.0";
+export const BACKEND_VERSION = "1.5.0";
 
 export class HttpError extends Error {
   status: number;
@@ -357,6 +357,8 @@ function toolEntity(tool: string): string {
   if (tool.includes("ai_usage")) return "ai_usage";
   if (tool.includes("household")) return "household";
   if (tool.includes("telegram_link")) return "telegram_link";
+  if (tool.includes("onboarding")) return "onboarding";
+  if (tool.includes("income") || tool.includes("profile")) return "profile";
   return "month_data";
 }
 
@@ -661,6 +663,152 @@ export async function takePendingExpense(
   if (expired) return null;
   return (data as { expense: PendingExpense }).expense;
 }
+
+// --- Onboarding do bot (v1.5) ---------------------------------------------
+// Estado por chat em telegram_onboarding (migração 0007): o webhook não
+// tem memória, então o passo atual e as respostas vivem no banco e são
+// lidas/gravadas com o JWT do usuário (RLS: só o próprio usuário).
+// Nada é salvo em profiles/budgets/goals antes da confirmação no resumo.
+
+export interface OnboardingRow {
+  chat_id: number;
+  user_id: string;
+  step: string;
+  data: Record<string, unknown>;
+  updated_at: string;
+}
+
+export async function getOnboardingState(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number
+): Promise<OnboardingRow | null> {
+  const { data, error } = await db
+    .from("telegram_onboarding")
+    .select("chat_id,user_id,step,data,updated_at")
+    .eq("user_id", userId)
+    .eq("chat_id", chatId)
+    .single();
+  if (error || !data) return null;
+  return data as OnboardingRow;
+}
+
+export async function saveOnboardingState(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number,
+  step: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  const { error } = await db.from("telegram_onboarding").upsert(
+    { chat_id: chatId, user_id: userId, step, data, updated_at: new Date().toISOString() },
+    { onConflict: "chat_id" }
+  );
+  if (error) throw new Error(error.message);
+}
+
+export async function deleteOnboardingState(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number
+): Promise<void> {
+  const { error } = await db
+    .from("telegram_onboarding")
+    .delete()
+    .eq("user_id", userId)
+    .eq("chat_id", chatId);
+  if (error) throw new Error(error.message);
+}
+
+/** O que a casa já tem configurado (para o onboarding pular o que existe). */
+export interface OnboardingContext {
+  income: number | null;
+  budgets: { category: string; monthly_limit: number }[];
+  goals: { title: string; target_amount: number }[];
+}
+
+export async function getOnboardingContext(auth: Authed): Promise<OnboardingContext> {
+  const { db, household } = auth;
+  const m = currentMonth();
+  const [prof, bd, gl] = await Promise.all([
+    db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
+    db.from("budgets").select("category, monthly_limit").eq("household_id", household.id).eq("month", m),
+    db.from("goals").select("title, target_amount").eq("household_id", household.id).order("created_at"),
+  ]);
+  const err = prof.error ?? bd.error ?? gl.error;
+  if (err) throw new Error(err.message);
+  const income = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
+  return {
+    income: income === null ? null : Number(income),
+    budgets: ((bd.data ?? []) as { category: string; monthly_limit: number | string }[]).map((b) => ({
+      category: b.category,
+      monthly_limit: Number(b.monthly_limit),
+    })),
+    goals: ((gl.data ?? []) as { title: string; target_amount: number | string }[]).map((g) => ({
+      title: g.title,
+      target_amount: Number(g.target_amount),
+    })),
+  };
+}
+
+// --- Renda mensal e salvamento do onboarding (v1.5) -----------------------
+// A renda é do USUÁRIO (profiles.monthly_income), não da casa: cada
+// membro tem a sua. O salvamento do onboarding grava tudo de uma vez
+// (renda + limites do mês + meta) numa só chamada auditada, reutilizando
+// os handlers de budget e meta — e só roda no "Salvar tudo" do resumo.
+
+export const setMonthlyIncomeSchema = z.object({ monthly_income: z.number().positive() });
+
+export const setMonthlyIncome: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
+  const { monthly_income } = setMonthlyIncomeSchema.parse(body ?? {});
+  const { data, error } = await auth.db
+    .from("profiles")
+    .update({ monthly_income })
+    .eq("id", auth.userId)
+    .select("id, monthly_income")
+    .single();
+  if (error) throw new Error(error.message);
+  return { entityType: "profile", entityId: auth.userId, result: data };
+};
+
+export const saveOnboardingSchema = z.object({
+  income: z.number().positive().optional(),
+  fixed_costs: z
+    .array(z.object({ category: z.string().min(1), monthly_limit: z.number().positive() }))
+    .default([]),
+  goal: z
+    .object({
+      title: z.string().min(1),
+      target_amount: z.number().positive(),
+      deadline: z.string().regex(DATE_RE).optional(),
+    })
+    .optional(),
+});
+
+export const saveOnboarding: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
+  const input = saveOnboardingSchema.parse(body ?? {});
+  const saved: { income?: number; budgets: string[]; goal?: string } = { budgets: [] };
+  if (input.income !== undefined) {
+    await setMonthlyIncome(auth, { monthly_income: input.income }, {});
+    saved.income = input.income;
+  }
+  const m = currentMonth();
+  for (const b of input.fixed_costs) {
+    await setBudget(auth, { category: b.category, monthly_limit: b.monthly_limit, month: m }, {});
+    saved.budgets.push(b.category);
+  }
+  if (input.goal) {
+    await addGoal(
+      auth,
+      { title: input.goal.title, target_amount: input.goal.target_amount, deadline: input.goal.deadline },
+      {}
+    );
+    saved.goal = input.goal.title;
+  }
+  return { entityType: "onboarding", entityId: null, result: saved };
+};
 
 // --- Casas, convites e vínculo do Telegram (v1.4) -------------------------
 // O dono convida por link gerado no app; o convidado aceita e entra na

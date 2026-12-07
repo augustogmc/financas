@@ -77,6 +77,47 @@ export function parseExpenseJson(input: unknown): { expense: ParsedExpense } | {
 
 const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 
+/** Formata um valor em reais (pt-BR): 3500 -> "R$ 3.500,00". */
+export function formatBRL(amount: number): string {
+  return brl.format(amount);
+}
+
+/**
+ * Lê um valor digitado pelo usuário no Telegram, com tolerância a
+ * formato brasileiro: "3500", "3.500", "3.500,00", "R$ 3.500,50",
+ * "3500,50", "45.5". Regras (convenção pt-BR):
+ * - "R$" no início e espaços são ignorados;
+ * - com ponto E vírgula, o ponto é milhar e a vírgula é decimal;
+ * - só vírgula: vírgula é decimal ("3500,50" = 3500.50);
+ * - só ponto: com 1 ou 2 dígitos depois é decimal ("45.5" = 45.5);
+ *   com exatamente 3 dígitos depois é milhar ("3.500" = 3500);
+ *   com vários pontos, todos são milhar ("1.250.000" = 1250000).
+ * Devolve null quando não dá para extrair um valor positivo.
+ */
+export function parseAmount(input: string): number | null {
+  if (typeof input !== "string") return null;
+  let s = input.trim().replace(/^\s*R\$\s*/i, "").replace(/\s+/g, "");
+  if (!s || /[^0-9.,]/.test(s)) return null;
+  const hasDot = s.includes(".");
+  const hasComma = s.includes(",");
+  if (hasDot && hasComma) {
+    s = s.replace(/\./g, "").replace(",", ".");
+  } else if (hasComma) {
+    s = s.replace(",", ".");
+  } else if (hasDot) {
+    const parts = s.split(".");
+    if (parts.length > 2) {
+      s = parts.join("");
+    } else if (parts[1].length === 3 && parts[0].length >= 1 && parts[0].length <= 3) {
+      s = parts.join("");
+    }
+    // Senão o ponto é decimal e fica como está.
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(n * 100) / 100;
+}
+
 export function formatExpense(expense: ParsedExpense): string {
   const sign = expense.type === "receita" ? "+" : "-";
   return `${sign} ${brl.format(expense.amount)}\n${expense.description}\nCategoria: ${expense.category}\nData: ${expense.date}`;

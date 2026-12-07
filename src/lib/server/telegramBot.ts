@@ -30,6 +30,19 @@
  * consultar (can_add=false) pode usar /uso, mas o bot recusa criar
  * gastos — antes mesmo de gastar cota do Gemini.
  *
+ * ONBOARDING (v1.5): ao vincular, o bot oferece configurar a conta em
+ * 3 perguntas (renda, custos fixos, meta). O estado vive na tabela
+ * telegram_onboarding (migração 0007) — passo atual + respostas em
+ * jsonb — porque o webhook não tem memória. A máquina de estados é
+ * pura e testável (telegram-bot/src/onboarding.ts); este arquivo só
+ * orquestra: carrega o estado, aplica a transição, persiste e envia.
+ * Enquanto o onboarding está ativo (qualquer passo exceto "welcome"),
+ * texto/foto/voz NÃO são interpretados como gasto: texto responde à
+ * pergunta atual e o resto recebe o pedido para concluir ou cancelar.
+ * Nada é salvo em profiles/budgets/goals antes do "Salvar tudo" do
+ * resumo — o salvamento passa por runAudited (saveOnboarding) com o
+ * JWT do usuário. Quem só consulta não faz onboarding.
+ *
  * Regras reaproveitadas sem duplicar: parse e prompt do Gemini
  * (telegram-bot/src/parse.ts), preços (telegram-bot/src/pricing.ts) e
  * cifra do vínculo (telegram-bot/src/linkCrypto.ts).
@@ -57,14 +70,33 @@ import {
   type ParsedExpense,
 } from "../../../telegram-bot/src/parse.js";
 import {
+  VIEWER_MSG,
+  alreadyConfiguredText,
+  applyOnboardingCallback,
+  applyOnboardingText,
+  buildSavePayload,
+  isFullyConfigured,
+  parseOnboardingRow,
+  renderOnboardingStep,
+  startOnboardingState,
+  summaryText,
+  welcomeOfferText,
+  type OnboardingState,
+} from "../../../telegram-bot/src/onboarding.js";
+import {
   addTransaction,
   authenticate,
   consumeTelegramLinkCode,
   countAiUsageToday,
+  deleteOnboardingState,
   fetchTelegramLinkByChat,
+  getOnboardingContext,
+  getOnboardingState,
   logAiUsage,
   monthAiUsageTotals,
   runAudited,
+  saveOnboarding,
+  saveOnboardingState,
   savePendingExpense,
   takePendingExpense,
   type Authed,
@@ -374,6 +406,136 @@ async function handleUsageCommand(cfg: BotConfig, auth: Authed, chatId: number):
   );
 }
 
+// --- Onboarding (v1.5) ------------------------------------------------------
+// A máquina de estados é pura (telegram-bot/src/onboarding.ts); aqui fica
+// só a orquestração: carregar/persistir o estado no banco, enviar as
+// mensagens e chamar o back-end auditado no "Salvar tudo".
+
+/** Quem só consulta não configura a conta. */
+function isViewer(auth: Authed): boolean {
+  return auth.household.role !== "owner" && !auth.household.can_add;
+}
+
+async function loadOnboarding(auth: Authed, chatId: number): Promise<OnboardingState | null> {
+  const row = await getOnboardingState(auth.db, auth.userId, chatId);
+  if (!row) return null;
+  return parseOnboardingRow(row.step, row.data);
+}
+
+async function persistOnboarding(auth: Authed, chatId: number, state: OnboardingState): Promise<void> {
+  await saveOnboardingState(auth.db, auth.userId, chatId, state.step, state.data as unknown as Record<string, unknown>);
+}
+
+async function clearOnboarding(auth: Authed, chatId: number): Promise<void> {
+  await deleteOnboardingState(auth.db, auth.userId, chatId);
+}
+
+/**
+ * Renderiza o passo atual do onboarding (avançando sozinho quando um
+ * passo já está satisfeito, ex.: todos os custos já têm limite na casa),
+ * persiste o estado final e envia a mensagem com os botões.
+ */
+async function sendOnboardingStep(cfg: BotConfig, auth: Authed, chatId: number, state: OnboardingState): Promise<void> {
+  const ctx = await getOnboardingContext(auth);
+  const rendered = renderOnboardingStep(state, ctx, todayBrasilia());
+  await persistOnboarding(auth, chatId, rendered.state);
+  await sendMessage(cfg, chatId, rendered.text, rendered.keyboard);
+}
+
+async function handleOnboardingCallback(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  query: TelegramCallbackQuery
+): Promise<void> {
+  await answerCallbackQuery(cfg, query.id);
+  const data = query.data ?? "";
+  const state = await loadOnboarding(auth, chatId);
+  // O Começar precisa saber se já está tudo configurado.
+  const ctx = data === "ob:start" ? await getOnboardingContext(auth) : null;
+  const { state: next, effect } = applyOnboardingCallback(state, data, {
+    canWrite: !isViewer(auth),
+    ctx,
+  });
+  switch (effect.kind) {
+    case "send_step":
+      if (next) await sendOnboardingStep(cfg, auth, chatId, next);
+      return;
+    case "send_text":
+      if (next) await persistOnboarding(auth, chatId, next);
+      await sendMessage(cfg, chatId, effect.text, effect.keyboard);
+      return;
+    case "delete_and_send":
+      await clearOnboarding(auth, chatId);
+      await sendMessage(cfg, chatId, effect.text);
+      return;
+    case "save": {
+      if (!next) return;
+      const payload = buildSavePayload(next, todayBrasilia());
+      const result = await runAudited(
+        "onboarding_save",
+        authHeader(jwt),
+        payload as unknown as Record<string, unknown>,
+        {},
+        saveOnboarding
+      );
+      if (result.status !== 200) {
+        const body = result.json as { error?: string };
+        await sendMessage(
+          cfg,
+          chatId,
+          `Não consegui salvar: ${body.error ?? "erro desconhecido"}\n\nSua configuração continua aqui — toque em Salvar tudo de novo ou envie /cancelar.`
+        );
+        return;
+      }
+      await clearOnboarding(auth, chatId);
+      await sendMessage(
+        cfg,
+        chatId,
+        `Tudo salvo! ✅\n\n${summaryText(next, todayBrasilia())}\n\nAgora é só enviar seus gastos por aqui — texto, foto ou voz.`
+      );
+      return;
+    }
+  }
+}
+
+/** /configurar — inicia, retoma de onde parou ou refaz a configuração. */
+async function handleConfigureCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
+  if (isViewer(auth)) {
+    await sendMessage(cfg, chatId, VIEWER_MSG);
+    return;
+  }
+  const state = await loadOnboarding(auth, chatId);
+  // Fluxo no meio: retoma de onde parou, sem perder as respostas.
+  if (state && state.step !== "welcome") {
+    await sendOnboardingStep(cfg, auth, chatId, state);
+    return;
+  }
+  const ctx = await getOnboardingContext(auth);
+  if (isFullyConfigured(ctx)) {
+    await sendMessage(cfg, chatId, alreadyConfiguredText(ctx), [
+      [
+        { text: "🔄 Refazer tudo", callback_data: "ob:redo" },
+        { text: "Sair", callback_data: "ob:cancel" },
+      ],
+    ]);
+    return;
+  }
+  await sendOnboardingStep(cfg, auth, chatId, startOnboardingState());
+}
+
+/** /cancelar — aborta o onboarding e apaga o estado (nada foi salvo). */
+async function handleCancelCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
+  const state = await loadOnboarding(auth, chatId);
+  if (!state) {
+    await sendMessage(cfg, chatId, "Nada para cancelar — você não está no meio de nenhuma configuração.");
+    return;
+  }
+  await clearOnboarding(auth, chatId);
+  await sendMessage(cfg, chatId, "Configuração cancelada, nada foi salvo. Envie /configurar quando quiser recomeçar.");
+}
+
 async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: TelegramCallbackQuery): Promise<void> {
   const chatId = query.message?.chat.id;
   if (chatId === undefined) return;
@@ -458,8 +620,29 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
     chatId,
     "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”.\n" +
       "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
-      "Comandos: /uso — seu uso de IA no mês."
+      "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
   );
+  // Oferece o onboarding (v1.5) na primeira vez que vincula — só para
+  // quem pode adicionar; quem só consulta recebe a recusa ao tentar
+  // Começar. Se a oferta falhar por qualquer motivo, o vínculo continua
+  // válido e o /configurar oferece depois.
+  try {
+    const linked = await authenticate(authHeader(entry.token));
+    if (linked.household.role === "owner" || linked.household.can_add) {
+      const existing = await getOnboardingState(authed, link.userId, chatId);
+      if (!existing) {
+        await saveOnboardingState(authed, link.userId, chatId, "welcome", { fixedCosts: {} });
+        await sendMessage(cfg, chatId, welcomeOfferText(), [
+          [
+            { text: "🚀 Começar", callback_data: "ob:start" },
+            { text: "Depois", callback_data: "ob:later" },
+          ],
+        ]);
+      }
+    }
+  } catch {
+    // Sem a oferta o vínculo continua válido.
+  }
 }
 
 // --- Entrada do webhook -------------------------------------------------------
@@ -479,6 +662,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     try {
       const linked = await getLinkedAuth(cfg, chatId);
       if (!linked) return; // sem vínculo, não há o que confirmar.
+      // Botões do onboarding (prefixo "ob:") têm fluxo próprio.
+      if (query.data?.startsWith("ob:")) {
+        await handleOnboardingCallback(cfg, linked.auth, linked.jwt, chatId, query);
+        return;
+      }
       await handleCallback(cfg, linked.auth, linked.jwt, query);
     } catch (err) {
       console.error("Erro no callback_query:", err instanceof Error ? err.message : err);
@@ -515,7 +703,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         chatId,
         "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”.\n" +
           "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
-          "Comandos: /uso — seu uso de IA no mês."
+          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
       );
       return;
     }
@@ -523,7 +711,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal\n• áudio: “recebi 200 de freelance”\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal\n• áudio: “recebi 200 de freelance”\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -532,7 +720,36 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await handleUsageCommand(cfg, auth, chatId);
       return;
     }
+    if (command === "/configurar") {
+      await handleConfigureCommand(cfg, auth, chatId);
+      return;
+    }
+    if (command === "/cancelar") {
+      await handleCancelCommand(cfg, auth, chatId);
+      return;
+    }
     if (command) return; // outro comando: ignora em silêncio.
+
+    // Onboarding ativo (qualquer passo exceto o convite inicial): o
+    // texto responde à pergunta atual e foto/voz não são gastos — pede
+    // para concluir ou cancelar primeiro, sem perder a mensagem.
+    const obState = await loadOnboarding(auth, chatId);
+    if (obState && obState.step !== "welcome") {
+      if (msg.text) {
+        const { state: next, effect } = applyOnboardingText(obState, msg.text);
+        if (effect.kind === "send_step") await sendOnboardingStep(cfg, auth, chatId, next);
+        else await sendMessage(cfg, chatId, effect.text);
+        return;
+      }
+      if (msg.photo?.length || msg.voice) {
+        await sendMessage(
+          cfg,
+          chatId,
+          "Você está no meio da configuração — conclua (ou envie /cancelar) para voltar a registrar gastos por foto ou voz."
+        );
+        return;
+      }
+    }
 
     if (msg.photo?.length) {
       const largest = msg.photo[msg.photo.length - 1];
