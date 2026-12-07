@@ -71,6 +71,27 @@ export default function Dashboard({ email }: { email: string }) {
   const [gTarget, setGTarget] = useState("");
   const [gDeadline, setGDeadline] = useState("");
 
+  // Confirmação inline de exclusão em dois passos (v1.7.2 — sem
+  // window.confirm, que navegadores automatizados dispensam sozinhos e
+  // nunca deixam a exclusão se concluir): o primeiro clique arma a
+  // confirmação da linha; o segundo executa. Nada é excluído com um
+  // clique só. Um único estado armado por vez: armar outra linha
+  // desarma a anterior.
+  type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member"; id: string };
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void) {
+    const armed = pendingDelete?.kind === kind && pendingDelete?.id === id;
+    if (armed) {
+      return (
+        <span className="row">
+          <button className="danger" onClick={() => { setPendingDelete(null); onDelete(); }}>Confirmar?</button>
+          <button className="ghost" onClick={() => setPendingDelete(null)}>Cancelar</button>
+        </span>
+      );
+    }
+    return <button className="danger" onClick={() => setPendingDelete({ kind, id })}>{label}</button>;
+  }
+
   // Troca de senha (primeiro acesso: quem entra com a senha temporária troca aqui)
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -158,7 +179,6 @@ export default function Dashboard({ email }: { email: string }) {
   }
 
   async function removeMember(m: HouseholdMember) {
-    if (!confirm(`Remover ${m.email} da casa? Ela perde o acesso aos dados e ao bot.`)) return;
     setCasaMsg("");
     const res = await apiFetch("/api/households/members", {
       method: "DELETE",
@@ -225,7 +245,6 @@ export default function Dashboard({ email }: { email: string }) {
   }
 
   async function deleteTransaction(id: string) {
-    if (!confirm("Excluir este lançamento?")) return;
     const { error } = await supabase.from("transactions").delete().eq("id", id);
     if (error) setError(error.message); else await load();
   }
@@ -270,7 +289,6 @@ export default function Dashboard({ email }: { email: string }) {
   }
 
   async function deleteGoal(id: string) {
-    if (!confirm("Excluir esta meta?")) return;
     const { error } = await supabase.from("goals").delete().eq("id", id);
     if (error) setError(error.message); else await load();
   }
@@ -390,7 +408,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <tbody>{filtered.map((t) => (
                   <tr key={t.id}><td>{t.date}</td><td>{t.description}</td><td>{t.category}</td>
                     <td className={t.type === "receita" ? "pos" : "neg"}>{t.type === "receita" ? "+" : "−"} {brl(Number(t.amount))}</td>
-                    <td>{canWrite && <button className="danger" onClick={() => void deleteTransaction(t.id)}>Excluir</button>}</td></tr>
+                    <td>{canWrite && deleteButton("transaction", t.id, "Excluir", () => void deleteTransaction(t.id))}</td></tr>
                 ))}</tbody></table>
             )}
           </div>
@@ -421,7 +439,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div key={b.id} style={{ margin: "12px 0" }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
                     <span><strong>{b.category}</strong> — {brl(spent)} de {brl(Number(b.monthly_limit))}</span>
-                    {canWrite && <button className="danger" onClick={() => void deleteBudget(b.id)}>Excluir</button>}
+                    {canWrite && deleteButton("budget", b.id, "Excluir", () => void deleteBudget(b.id))}
                   </div>
                   <div className={`bar ${over ? "over" : ""}`}><div style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
                   {over && <p className="neg">Estourou o orçamento em {brl(spent - Number(b.monthly_limit))}.</p>}
@@ -453,7 +471,7 @@ export default function Dashboard({ email }: { email: string }) {
               <div key={g.id} className="card">
                 <div className="row" style={{ justifyContent: "space-between" }}>
                   <strong>{g.title}</strong>
-                  {canWrite && <button className="danger" onClick={() => void deleteGoal(g.id)}>Excluir</button>}
+                  {canWrite && deleteButton("goal", g.id, "Excluir", () => void deleteGoal(g.id))}
                 </div>
                 <p>{brl(Number(g.saved_amount))} de {brl(Number(g.target_amount))} — {Math.round(ratio * 100)}%{g.deadline ? ` · prazo ${g.deadline}` : ""}</p>
                 <div className="bar"><div style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
@@ -493,7 +511,7 @@ export default function Dashboard({ email }: { email: string }) {
                           <button className="ghost" onClick={() => void toggleMemberCanAdd(m)}>
                             {m.can_add ? "Passar para só consultar" : "Liberar adição"}
                           </button>
-                          <button className="danger" onClick={() => void removeMember(m)}>Remover</button>
+                          {deleteButton("member", m.user_id, "Remover", () => void removeMember(m))}
                         </span>
                       )}
                     </td>
