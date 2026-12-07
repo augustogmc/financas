@@ -223,6 +223,10 @@ Regras:
    com RLS próprio) para a anonimização e o extrato (v1.6, abaixo).
    **Ordem de deploy da v1.6: aplique a 0008 ANTES de subir o código** —
    o webhook v1.6 grava o rascunho da importação a cada documento recebido.
+   A nona cria as funções de lock da renovação do vínculo (claim /
+   complete / release), com RLS próprio — **ordem de deploy da v1.7.1:
+   aplique a 0009 ANTES de subir o código** (sem elas, o webhook cai
+   no caminho legado, sem a proteção contra concorrência).
    - Alternativa com CLI: `supabase link --project-ref SEU-PROJETO` e
      `supabase db push` (os arquivos já estão em `supabase/migrations/`).
 4. Copie em **Settings > API**: a **Project URL** e a **anon public key**.
@@ -404,7 +408,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3, bot mais humano na v1.7)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3, bot mais humano na v1.7, vínculo que não desconecta na v1.7.1)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -514,6 +518,7 @@ Nada do que identifica o usuário vai para a IA. O fluxo é:
   botões de resumos antigos). Extrato sem nenhum lançamento válido
   vira pergunta ("era um extrato mesmo?") em vez de erro seco.
 - **Bot mais humano (v1.7):** saudações ("oi", "bom dia", "tudo bem?") e agradecimentos recebem resposta de verdade, e perguntas sobre o mês são respondidas com os dados reais da casa — "quanto gastei esse mês?" (total + 3 maiores categorias), "quanto ganhei esse mês?", "qual meu saldo?" (com a ressalva de que é o saldo do mês, não o da conta) e "quanto gastei com mercado esse mês?" (qualquer categoria do app). Tudo determinístico, sem chamada de IA (não gasta cota) e sem enviar nada para fora (`telegram-bot/src/conversation.ts`); viewer pode consultar. Quando o texto não é gasto, extrato, saudação, pergunta, comando ou onboarding, o bot pergunta o que a pessoa queria em vez da frase pronta antiga ("Não consegui extrair o valor..."), que não é mais enviada; sem valor, pergunta o valor ("Faltou o valor — quanto foi esse gasto?"). Mensagens principais (confirmação, cancelamento, erros de foto/voz) ficaram mais curtas e conversacionais, sem mudar o sentido nem os botões. O /start e o /ajuda passam a mencionar as perguntas.
+- **Vínculo que não desconecta (v1.7.1):** em 2026-12-07 o vínculo quebrou sozinho — o Supabase rotaciona o refresh token a cada renovação e revoga a família inteira se o token antigo for reutilizado, e o webhook serverless tem várias instâncias em paralelo renovando ao mesmo tempo. Agora a renovação usa um lock distribuído por chat no banco (claim atômico, migração 0009): só uma instância renova com o token armazenado por vez; quem perde o lock espera, tenta de novo e relê o token já rotacionado. O token novo é persistido pela RPC de complete (sem depender de JWT nem de RLS) e, em último caso, pelo upsert legado; se persistir falhar, o erro vai para o log em voz alta e o vínculo nunca é apagado por falha de renovação. Quando o refresh falha, o log traz a causa exata do Supabase (sem expor tokens); o usuário continua vendo só o pedido para vincular novamente. **Ordem de deploy da v1.7.1: aplique a 0009 ANTES de subir o código** — sem as funções de lock, o webhook cai no caminho legado (funciona, mas sem a proteção contra concorrência).
 
 **Nada é armazenado além da informação extraída:** nenhum byte de
 imagem, áudio ou documento é persistido — nada em Supabase Storage,

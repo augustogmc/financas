@@ -82,6 +82,15 @@
  *   extrair o valor...") sumiu — quando o texto não é gasto,
  *   extrato, saudação, pergunta, comando ou onboarding, o bot
  *   pergunta o que a pessoa queria. As mensagens principais
+ * - VÍNCULO QUE NÃO DESCONECTA (v1.7.1, telegram-bot/src/refreshLock.ts
+ *   + migração 0009): a renovação do JWT usa lock distribuído por chat
+ *   (claim atômico no banco) — só uma instância serverless renova com
+ *   o token armazenado por vez, porque o Supabase rotaciona o refresh
+ *   token e revoga a família inteira se o token antigo for reutilizado
+ *   (foi o que quebrou o vínculo em 2026-12-07). O token rotacionado é
+ *   persistido pela RPC de complete (sem depender de JWT/RLS) e, em
+ *   último caso, pelo upsert legado; falha ao persistir é registrada em
+ *   voz alta e o vínculo nunca é apagado por falha de renovação.
  *   (confirmação, cancelamento, erros de foto/voz) ficaram mais
  *   curtas e conversacionais, sem mudar o sentido nem os botões.
  * - Retry (v1.6.1): erro transitório do Gemini (503, overloaded,
@@ -153,6 +162,7 @@ import {
   type MonthQuery,
   type MonthTotals,
 } from "../../../telegram-bot/src/conversation.js";
+import { refreshJwtWithLock } from "../../../telegram-bot/src/refreshLock.js";
 import {
   VIEWER_MSG,
   alreadyConfiguredText,
@@ -170,6 +180,8 @@ import {
 import {
   addTransaction,
   authenticate,
+  claimTelegramRefreshLock,
+  completeTelegramRefresh,
   consumeTelegramLinkCode,
   countAiUsageToday,
   currentMonth,
@@ -184,6 +196,7 @@ import {
   importTransactions,
   logAiUsage,
   monthAiUsageTotals,
+  releaseTelegramRefreshLock,
   runAudited,
   saveImportDraft,
   saveOnboarding,
@@ -308,11 +321,21 @@ const LINK_INSTRUCTIONS =
 // Cache por chat (a instância serverless pode atender vários chats).
 // Guarda só o JWT e o refresh token em claro em memória, até expirar.
 const jwtCache = new Map<number, { token: string; expiresAtMs: number; refreshToken: string }>();
+// Renovações em andamento por chat NESTA instância: mensagens
+// concorrentes compartilham UMA renovação em vez de disparar várias.
+const refreshInFlight = new Map<
+  number,
+  Promise<{ token: string; expiresAtMs: number; refreshToken: string }>
+>();
 
-async function refreshJwt(
-  cfg: BotConfig,
-  chatId: number,
-  userId: string,
+/**
+ * Renovação direta SEM lock — usada SÓ pelo /vincular. Ali o token vem
+ * do código recém-consumido (nunca usado para refresh) e o vínculo
+ * ainda não existe no banco (o upsert que cria a linha vem depois), ou
+ * seja: não há linha para travar nem token armazenado em disputa. O
+ * token rotacionado é persistido pelo upsert do /vincular, como antes.
+ */
+async function refreshJwtDirect(
   refreshToken: string
 ): Promise<{ token: string; expiresAtMs: number; refreshToken: string }> {
   const supabase = createClient(supabaseUrl(), supabaseAnonKey(), {
@@ -320,52 +343,105 @@ async function refreshJwt(
   });
   const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
   if (error || !data.session) {
-    jwtCache.delete(chatId);
     throw new Error("Não consegui renovar o login. Vincule novamente: /vincular com um código novo do app.");
   }
-  const nextRefresh = data.session.refresh_token ?? refreshToken;
-  const entry = {
+  return {
     token: data.session.access_token,
     expiresAtMs: (data.session.expires_at ?? 0) * 1000,
-    refreshToken: nextRefresh,
+    refreshToken: data.session.refresh_token ?? refreshToken,
   };
-  jwtCache.set(chatId, entry);
-  // Se o Supabase rotacionou o refresh token, persiste o novo cifrado
-  // para o próximo uso não falhar com o token antigo.
-  if (nextRefresh !== refreshToken) {
-    const authed = createClient(supabaseUrl(), supabaseAnonKey(), {
-      auth: { persistSession: false, autoRefreshToken: false },
-      global: { headers: { Authorization: `Bearer ${entry.token}` } },
-    });
-    const { error: upErr } = await authed.from("telegram_links").upsert(
-      {
-        chat_id: chatId,
-        user_id: userId,
-        refresh_token_enc: encryptRefreshToken(cfg.botLinkSecret, nextRefresh),
-      },
-      { onConflict: "chat_id" }
-    );
-    if (upErr) console.error("Falha ao atualizar o vínculo rotacionado:", upErr.message);
-  }
-  return entry;
+}
+
+/**
+ * Renova o JWT do vínculo com lock distribuído (v1.7.1 — o lock vive em
+ * telegram-bot/src/refreshLock.ts, as RPCs em backend.ts, migração 0009).
+ * Só uma instância serverless renova com o token armazenado por vez:
+ * sem isso, duas renovações paralelas com o mesmo token antigo fazem o
+ * Supabase revogar a família de tokens e o vínculo quebra para sempre
+ * (2026-12-07). A causa exata do Supabase vai para o log; o usuário
+ * continua vendo só o pedido para vincular novamente.
+ */
+async function refreshJwt(
+  cfg: BotConfig,
+  chatId: number,
+  userId: string
+): Promise<{ token: string; expiresAtMs: number; refreshToken: string }> {
+  const supabase = createClient(supabaseUrl(), supabaseAnonKey(), {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return refreshJwtWithLock({
+    claimLock: (lockSeconds) => claimTelegramRefreshLock(chatId, lockSeconds),
+    completeLock: (lockId, newEnc) => completeTelegramRefresh(chatId, lockId, newEnc),
+    releaseLock: (lockId) => releaseTelegramRefreshLock(chatId, lockId).then(() => undefined),
+    readStoredTokenEnc: async () => {
+      const link = await fetchTelegramLinkByChat(chatId);
+      return link?.refreshTokenEnc ?? null;
+    },
+    refreshSession: async (refreshToken) => {
+      const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
+      if (error || !data.session) {
+        throw new Error(
+          error
+            ? `refreshSession falhou: ${error.message} (status ${error.status})`
+            : "refreshSession não devolveu sessão."
+        );
+      }
+      return {
+        accessToken: data.session.access_token,
+        expiresAtMs: (data.session.expires_at ?? 0) * 1000,
+        nextRefreshToken: data.session.refresh_token ?? refreshToken,
+      };
+    },
+    // Último recurso para persistir o token rotacionado (upsert com o
+    // JWT novo + RLS) quando a RPC de complete falha.
+    persistRotatedTokenLegacy: async (newEnc, accessToken) => {
+      const authed = createClient(supabaseUrl(), supabaseAnonKey(), {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { headers: { Authorization: `Bearer ${accessToken}` } },
+      });
+      const { error: upErr } = await authed.from("telegram_links").upsert(
+        {
+          chat_id: chatId,
+          user_id: userId,
+          refresh_token_enc: newEnc,
+        },
+        { onConflict: "chat_id" }
+      );
+      if (upErr) {
+        console.error("Falha ao atualizar o vínculo rotacionado (legado):", upErr.message);
+        return false;
+      }
+      return true;
+    },
+    decrypt: (enc) => decryptRefreshToken(cfg.botLinkSecret, enc),
+    encrypt: (token) => encryptRefreshToken(cfg.botLinkSecret, token),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    logError: (message) => console.error(message),
+    logWarn: (message) => console.warn(message),
+  });
 }
 
 async function getJwt(cfg: BotConfig, chatId: number, link: TelegramLink): Promise<string> {
   const now = Date.now();
   const cached = jwtCache.get(chatId);
   if (cached && cached.expiresAtMs - now > 60_000) return cached.token;
-  let refreshToken: string;
-  if (cached) {
-    refreshToken = cached.refreshToken;
-  } else {
-    try {
-      refreshToken = decryptRefreshToken(cfg.botLinkSecret, link.refreshTokenEnc);
-    } catch {
-      throw new Error("Não consegui decifrar o vínculo. Vincule novamente com um código novo do app.");
-    }
+  const inFlight = refreshInFlight.get(chatId);
+  if (inFlight) {
+    const entry = await inFlight;
+    return entry.token;
   }
-  const entry = await refreshJwt(cfg, chatId, link.userId, refreshToken);
-  return entry.token;
+  const p = refreshJwt(cfg, chatId, link.userId);
+  refreshInFlight.set(chatId, p);
+  try {
+    const entry = await p;
+    jwtCache.set(chatId, entry);
+    return entry.token;
+  } catch (err) {
+    jwtCache.delete(chatId);
+    throw err;
+  } finally {
+    if (refreshInFlight.get(chatId) === p) refreshInFlight.delete(chatId);
+  }
 }
 
 function authHeader(jwt: string): string {
@@ -1202,9 +1278,10 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
   }
   // Renova o JWT com o token do código e grava o vínculo deste chat.
   // Se o Supabase rotacionar o refresh token, guarda o novo.
+  // Direto (sem lock): o token é novo e o vínculo ainda não existe.
   let entry;
   try {
-    entry = await refreshJwt(cfg, chatId, link.userId, refreshToken);
+    entry = await refreshJwtDirect(refreshToken);
   } catch (err) {
     await sendMessage(cfg, chatId, err instanceof Error ? err.message : "Não consegui renovar o login.");
     return;

@@ -75,7 +75,7 @@ import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js"
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.7.0";
+export const BACKEND_VERSION = "1.7.1";
 
 export class HttpError extends Error {
   status: number;
@@ -1300,4 +1300,67 @@ export async function consumeTelegramLinkCode(code: string): Promise<TelegramLin
   const row = ((data ?? []) as { user_id: string; refresh_token_enc: string }[])[0];
   if (!row) throw new Error("Código inválido ou expirado.");
   return { userId: row.user_id, refreshTokenEnc: row.refresh_token_enc };
+}
+
+// --- Lock distribuído de renovação do vínculo (v1.7.1, migração 0009) --------
+// POR QUE: o Supabase rotaciona o refresh token a cada refreshSession e
+// tem detecção de reuso. O webhook é serverless (várias instâncias em
+// paralelo, cada uma com seu cache em memória): sem lock, duas
+// instâncias renovando com o mesmo token antigo revogam a família
+// inteira e o vínculo quebra para sempre (2026-12-07). O claim atômico
+// garante que só uma instância renova por vez; o complete persiste o
+// token novo sem depender de JWT nem de RLS (SECURITY DEFINER).
+// As funções lançam o erro original do PostgREST (com .code) para o
+// chamador detectar "função ausente" (0009 ainda não aplicada).
+export interface RefreshLockClaim {
+  acquired: boolean;
+  refreshTokenEnc: string | null;
+  lockId: string | null;
+}
+
+export async function claimTelegramRefreshLock(
+  chatId: number,
+  lockSeconds = 60
+): Promise<RefreshLockClaim> {
+  requireNoServiceRole();
+  const { data, error } = await anonClient().rpc("claim_telegram_refresh_lock", {
+    p_chat_id: chatId,
+    p_lock_seconds: lockSeconds,
+  });
+  if (error) throw error;
+  const row = (Array.isArray(data) ? data[0] : data) as {
+    acquired?: boolean;
+    refresh_token_enc?: string | null;
+    lock_id?: string | null;
+  } | null | undefined;
+  return {
+    acquired: row?.acquired === true,
+    refreshTokenEnc: row?.refresh_token_enc ?? null,
+    lockId: row?.lock_id ?? null,
+  };
+}
+
+export async function completeTelegramRefresh(
+  chatId: number,
+  lockId: string,
+  refreshTokenEnc: string
+): Promise<boolean> {
+  requireNoServiceRole();
+  const { data, error } = await anonClient().rpc("complete_telegram_refresh", {
+    p_chat_id: chatId,
+    p_lock_id: lockId,
+    p_refresh_token_enc: refreshTokenEnc,
+  });
+  if (error) throw error;
+  return data === true || (Array.isArray(data) && data[0] === true);
+}
+
+export async function releaseTelegramRefreshLock(chatId: number, lockId: string): Promise<boolean> {
+  requireNoServiceRole();
+  const { data, error } = await anonClient().rpc("release_telegram_refresh_lock", {
+    p_chat_id: chatId,
+    p_lock_id: lockId,
+  });
+  if (error) throw error;
+  return data === true || (Array.isArray(data) && data[0] === true);
 }
