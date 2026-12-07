@@ -197,7 +197,7 @@ function config(): BotConfig {
     botToken: required("TELEGRAM_BOT_TOKEN"),
     geminiApiKey: required("GEMINI_API_KEY"),
     botLinkSecret: secret,
-    geminiModel: process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+    geminiModel: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
     aiMonthlyCapUsd: Number(process.env.AI_MONTHLY_CAP_USD ?? "1.00"),
     aiDailyLimit: Number(process.env.AI_DAILY_LIMIT ?? "20"),
   };

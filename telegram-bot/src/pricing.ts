@@ -10,14 +10,17 @@ export interface ModelPrice {
 }
 
 export const GEMINI_PRICES: Record<string, ModelPrice> = {
+  // 2.5-flash foi descontinuado para novos usuários (404 NOT_FOUND em
+  // 2026-12-07); mantido aqui só para o custo histórico já registrado.
   "gemini-2.5-flash": { inputPerMillion: 0.3, outputPerMillion: 2.5 },
   "gemini-2.5-flash-lite": { inputPerMillion: 0.1, outputPerMillion: 0.4 },
+  "gemini-3.5-flash-lite": { inputPerMillion: 0.3, outputPerMillion: 2.5 },
 };
 
-// Modelo desconhecido usa o preço do Flash padrão — estimativa
+// Modelo desconhecido usa o preço do Flash-Lite atual — estimativa
 // conservadora documentada, nunca zero silencioso.
 export function priceFor(model: string): ModelPrice {
-  return GEMINI_PRICES[model] ?? GEMINI_PRICES["gemini-2.5-flash"];
+  return GEMINI_PRICES[model] ?? GEMINI_PRICES["gemini-3.5-flash-lite"];
 }
 
 export function estimateCostUsd(model: string, tokensIn: number, tokensOut: number): number {

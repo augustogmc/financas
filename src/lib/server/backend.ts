@@ -75,7 +75,7 @@ import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js"
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.6.1";
+export const BACKEND_VERSION = "1.6.2";
 
 export class HttpError extends Error {
   status: number;

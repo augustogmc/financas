@@ -244,7 +244,7 @@ Regras:
      `TELEGRAM_WEBHOOK_SECRET`, `BOT_LINK_SECRET` — bot webhook (segredos: marque
      como Sensitive; nunca use `NEXT_PUBLIC_` nelas)
    - `GEMINI_MODEL`, `AI_MONTHLY_CAP_USD`, `AI_DAILY_LIMIT` — opcionais
-     (têm padrão: `gemini-2.5-flash`, `1.00`, `20`)
+     (têm padrão: `gemini-3.5-flash-lite`, `1.00`, `20`)
    - `NEXT_PUBLIC_MCP_URL` — (opcional) a URL pública do seu MCP,
      ex.: `https://seu-mcp.exemplo.com/mcp`
    **LEGADO (v1.3, não usadas desde a v1.4):** `TELEGRAM_CHAT_ID` e
@@ -286,7 +286,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.6.1","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.6.2","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -496,6 +496,12 @@ Nada do que identifica o usuário vai para a IA. O fluxo é:
   erros de parse não são retentados. Cada tentativa que devolve uso é
   registrada em `ai_usage` — o retry não esconde custo nem muda os
   limites diário/mensal.
+- **Troca de modelo (v1.6.2):** o `gemini-2.5-flash` foi descontinuado
+  para novos usuários (o Gemini devolvia 404 NOT_FOUND em toda chamada,
+  e o bot respondia "A IA falhou ao ler isso"). O padrão passou a ser
+  `gemini-3.5-flash-lite` (testado com a chave do projeto), e a variável
+  `GEMINI_MODEL` na Vercel precisa ter o mesmo valor — o padrão do
+  código não vale enquanto a variável existir com o modelo antigo.
 
 **Nada é armazenado além da informação extraída:** nenhum byte de
 imagem, áudio ou documento é persistido — nada em Supabase Storage,
@@ -789,7 +795,7 @@ Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql`,
 | `TELEGRAM_BOT_TOKEN` | Vercel (webhook) e bot local | Token do @BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | Vercel (webhook) | Segredo do webhook (mesmo do `setWebhook`) |
 | `GEMINI_API_KEY` | Vercel (webhook) e bot local | Chave do Google AI Studio (plano gratuito) |
-| `GEMINI_MODEL` | Vercel (webhook) e bot local | Modelo, padrão `gemini-2.5-flash` |
+| `GEMINI_MODEL` | Vercel (webhook) e bot local | Modelo, padrão `gemini-3.5-flash-lite` |
 | `BOT_LINK_SECRET` | Vercel (webhook) e bot local | Segredo para cifrar os códigos e vínculos do Telegram |
 | `TELEGRAM_CHAT_ID` | **Legado (v1.3)** | Não usado desde a v1.4; remover da Vercel após re-vincular pelo app |
 | `TELEGRAM_LINKED_REFRESH_TOKEN_ENC` | **Legado (v1.3)** | Não usado desde a v1.4; remover da Vercel após re-vincular pelo app |
