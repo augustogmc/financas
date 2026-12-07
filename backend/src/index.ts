@@ -30,6 +30,7 @@ import {
   runAudited,
   setBudget,
   updateGoal,
+  updateTransaction,
   type Handler,
 } from "../../src/lib/server/backend.js";const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
@@ -81,6 +82,7 @@ app.post("/api/ai-usage", audited("ai_usage_log", logAiUsage));
 app.post("/api/month-data", audited("get_month_data", getMonthData));
 app.post("/api/transactions", audited("add_transaction", addTransaction));
 app.delete("/api/transactions/:id", audited("delete_transaction", deleteTransaction));
+app.patch("/api/transactions/:id", audited("update_transaction", updateTransaction));
 app.post("/api/budgets", audited("set_budget", setBudget));
 app.delete("/api/budgets/:id", audited("delete_budget", deleteBudget));
 app.post("/api/goals", audited("add_goal", addGoal));

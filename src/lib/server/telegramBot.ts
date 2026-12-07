@@ -2,15 +2,16 @@
  * Bot do Telegram como webhook serverless (v1.4).
  *
  * Mesma lógica do bot de polling (telegram-bot/src/index.ts) — texto,
- * foto e voz -> Gemini -> confirmação com botões inline -> POST de
+ * foto e voz -> Gemini -> SALVA NA HORA -> botões [Corrigir] [Desfazer]
+ * (v1.8.0; antes havia confirmação antes de salvar) -> POST de
  * transação com o JWT do usuário -> Supabase com RLS + audit_logs —
  * adaptada para funções serverless, que não têm memória nem processo
  * persistente:
  *   - Telegram via fetch direto na Bot API (sem node-telegram-bot-api);
  *   - back-end chamado pelo núcleo compartilhado (./backend), sem HTTP
  *     interno e sem BACKEND_URL;
- *   - o gasto aguardando confirmação vive na tabela telegram_pending
- *     (migração 0004), não num Map em memória;
+ *   - o gasto já salvo (para corrigir/desfazer por 30 minutos) vive na
+ *     tabela telegram_pending (migração 0004), não num Map em memória;
  *   - o freio diário conta as linhas de ai_usage criadas hoje
  *     (countAiUsageToday), não um arquivo local — o arquivo não
  *     sobrevive entre invocações serverless;
@@ -125,7 +126,6 @@ import { withGeminiRetry } from "../../../telegram-bot/src/geminiRetry.js";
 import { decryptRefreshToken, encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "../../../telegram-bot/src/ocr.js";
 import {
-  formatExpense,
   geminiPrompt,
   geminiStatementPrompt,
   geminiTranscribePrompt,
@@ -162,6 +162,20 @@ import {
   type MonthQuery,
   type MonthTotals,
 } from "../../../telegram-bot/src/conversation.js";
+import {
+  SAVE_FIX_PREFIX,
+  applyFixPatch,
+  buildFixCategoryKeyboard,
+  buildFixFieldKeyboard,
+  buildSavedKeyboard,
+  fieldPrompt,
+  isCategoryForExpense,
+  parseFixValue,
+  savedMessageText,
+  savedOneLiner,
+  type ExpenseSaveState,
+  type FixPatch,
+} from "../../../telegram-bot/src/saveFix.js";
 import { refreshJwtWithLock } from "../../../telegram-bot/src/refreshLock.js";
 import {
   VIEWER_MSG,
@@ -185,9 +199,12 @@ import {
   consumeTelegramLinkCode,
   countAiUsageToday,
   currentMonth,
+  deleteExpenseState,
   deleteImportDraft,
   deleteOnboardingState,
+  deleteTransaction,
   fetchTelegramLinkByChat,
+  getExpenseState,
   getImportDraft,
   getKnownIdentifiers,
   getMonthData,
@@ -198,12 +215,12 @@ import {
   monthAiUsageTotals,
   releaseTelegramRefreshLock,
   runAudited,
+  saveExpenseState,
   saveImportDraft,
   saveOnboarding,
   saveOnboardingState,
-  savePendingExpense,
   takeImportDraft,
-  takePendingExpense,
+  updateTransaction,
   type Authed,
   type TelegramLink,
 } from "./backend.js";
@@ -679,15 +696,38 @@ async function handleExpenseInput(
     return;
   }
 
-  // A confirmação vive no Supabase (telegram_pending): o webhook não tem
-  // memória entre invocações e o Confirmar pode cair noutra instância.
-  await savePendingExpense(auth.db, auth.userId, chatId, parsed.expense);
-  await sendMessage(cfg, chatId, `É isso? Confirma pra mim:\n\n${formatExpense(parsed.expense)}`, [
-    [
-      { text: "✅ Confirmar", callback_data: "confirm" },
-      { text: "❌ Cancelar", callback_data: "cancel" },
-    ],
-  ]);
+  // v1.8.0: o bot SALVA o gasto na hora (com auditoria) e guarda o
+  // estado em telegram_pending por 30 minutos, para corrigir ou
+  // desfazer com os botões [Corrigir] [Desfazer]. Não há mais
+  // confirmação antes de salvar no gasto único.
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode adicionar lançamentos. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+  const result = await runAudited("add_transaction", authHeader(jwt), parsed.expense as unknown as Record<string, unknown>, {}, addTransaction);
+  if (result.status !== 200) {
+    const body = result.json as { error?: string };
+    await sendMessage(cfg, chatId, `Não consegui salvar: ${body.error ?? "erro desconhecido"}`);
+    return;
+  }
+  const saved = result.json as { id: string };
+  try {
+    await saveExpenseState(auth.db, auth.userId, chatId, {
+      kind: "saved",
+      transactionId: saved.id,
+      expense: parsed.expense,
+      createdAtMs: Date.now(),
+    });
+  } catch (err) {
+    // O lançamento já foi salvo; sem o estado só perde o
+    // corrigir/desfazer pelo bot (o app continua editando). Loga e segue.
+    console.error("Falha ao gravar o estado do gasto salvo:", err instanceof Error ? err.message : err);
+  }
+  await sendMessage(cfg, chatId, savedMessageText(parsed.expense), buildSavedKeyboard());
 }
 
 // --- Extrato (v1.6 documento, v1.6.1 texto colado, v1.6.3 foto) ---------
@@ -1039,8 +1079,19 @@ async function handleConfigureCommand(cfg: BotConfig, auth: Authed, chatId: numb
   await sendOnboardingStep(cfg, auth, chatId, startOnboardingState());
 }
 
-/** /cancelar — aborta o onboarding e apaga o estado (nada foi salvo). */
+/** /cancelar — sai do modo de correção (o lançamento continua salvo) ou aborta o onboarding. */
 async function handleCancelCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
+  const fixState = await getExpenseState(auth.db, auth.userId, chatId);
+  if (fixState?.kind === "fixing") {
+    await saveExpenseState(auth.db, auth.userId, chatId, {
+      kind: "saved",
+      transactionId: fixState.transactionId,
+      expense: fixState.expense,
+      createdAtMs: fixState.createdAtMs,
+    });
+    await sendMessage(cfg, chatId, "Saí da correção — o lançamento continua salvo.");
+    return;
+  }
   const state = await loadOnboarding(auth, chatId);
   if (!state) {
     await sendMessage(cfg, chatId, "Nada para cancelar — você não está no meio de nenhuma configuração.");
@@ -1168,6 +1219,11 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     await handleImportFixCallback(cfg, auth, chatId, query);
     return;
   }
+  // Corrigir/desfazer o gasto salvo (v1.8.0).
+  if (query.data?.startsWith(SAVE_FIX_PREFIX)) {
+    await handleSaveFixCallback(cfg, auth, jwt, chatId, query);
+    return;
+  }
   // Importação de extrato (v1.6): confirmação do lote com dedupe.
   if (query.data === "import_cancel") {
     await deleteImportDraft(auth.db, auth.userId, chatId);
@@ -1227,33 +1283,187 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     );
     return;
   }
-  if (query.data === "cancel") {
-    // Consome o rascunho pendente, se houver, e confirma o cancelamento.
-    await takePendingExpense(auth.db, auth.userId, chatId);
-    await sendMessage(cfg, chatId, "Beleza, cancelei — nada foi salvo.");
+  if (query.data === "confirm" || query.data === "cancel") {
+    // Botões do fluxo antigo (pré-v1.8.0): a confirmação não existe
+    // mais — o gasto já é salvo na hora. Não apaga o estado novo.
+    const state = await getExpenseState(auth.db, auth.userId, chatId);
+    if (state) {
+      await sendMessage(
+        cfg,
+        chatId,
+        "Esse botão é do fluxo antigo — o gasto mais recente já está salvo. Use Corrigir ou Desfazer na mensagem dele."
+      );
+    } else if (query.data === "cancel") {
+      await sendMessage(cfg, chatId, "Beleza, cancelei — nada foi salvo.");
+    } else {
+      await sendMessage(cfg, chatId, "Esse pedido de confirmação expirou — pode mandar o gasto de novo?");
+    }
     return;
   }
-  if (query.data !== "confirm") return;
-  const expense: ParsedExpense | null = await takePendingExpense(auth.db, auth.userId, chatId);
-  if (!expense) {
-    await sendMessage(cfg, chatId, "Nada para confirmar — pode mandar o gasto de novo? (A confirmação expira em 30 minutos.)");
+}
+
+// --- Corrigir/desfazer o gasto salvo (v1.8.0) ---------------------------
+// Callbacks "sv:*": o gasto já foi salvo; o estado vive em
+// telegram_pending por 30 minutos. [Desfazer] apaga a transação
+// (auditado como delete_transaction); [Corrigir] abre o menu de campos
+// e cada valor novo atualiza a transação (auditado como
+// update_transaction). /cancelar sai do modo de correção sem apagar.
+async function handleSaveFixCallback(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  query: TelegramCallbackQuery
+): Promise<void> {
+  const data = query.data ?? "";
+  const state = await getExpenseState(auth.db, auth.userId, chatId);
+  if (!state) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "O prazo para corrigir ou desfazer passou (30 minutos) — dá para editar ou excluir o lançamento pelo app."
+    );
     return;
   }
   if (auth.household.role !== "owner" && !auth.household.can_add) {
     await sendMessage(
       cfg,
       chatId,
-      "Você só pode consultar esta casa — não pode adicionar lançamentos. Peça ao dono para liberar a adição."
+      "Você só pode consultar esta casa — não pode corrigir nem desfazer lançamentos. Peça ao dono para liberar a adição."
     );
     return;
   }
-  const result = await runAudited("add_transaction", authHeader(jwt), expense as unknown as Record<string, unknown>, {}, addTransaction);
-  if (result.status !== 200) {
-    const body = result.json as { error?: string };
-    await sendMessage(cfg, chatId, `Não consegui salvar: ${body.error ?? "erro desconhecido"}`);
+
+  // Desfazer: apaga a transação salva.
+  if (data === `${SAVE_FIX_PREFIX}undo`) {
+    const result = await runAudited("delete_transaction", authHeader(jwt), {}, { id: state.transactionId }, deleteTransaction);
+    if (result.status === 404) {
+      await deleteExpenseState(auth.db, auth.userId, chatId);
+      await sendMessage(cfg, chatId, "Não encontrei mais esse lançamento — pode ter sido excluído no app.");
+      return;
+    }
+    if (result.status !== 200) {
+      const body = result.json as { error?: string };
+      await sendMessage(cfg, chatId, `Não consegui desfazer: ${body.error ?? "erro desconhecido"}`);
+      return;
+    }
+    await deleteExpenseState(auth.db, auth.userId, chatId);
+    await sendMessage(cfg, chatId, "Pronto, desfiz — o lançamento foi apagado.");
     return;
   }
-  await sendMessage(cfg, chatId, `Salvo! ✅\n\n${formatExpense(expense)}`);
+
+  // Concluir: volta ao resumo do gasto salvo (sai do modo de correção).
+  if (data === `${SAVE_FIX_PREFIX}back`) {
+    const back: ExpenseSaveState = {
+      kind: "saved",
+      transactionId: state.transactionId,
+      expense: state.expense,
+      createdAtMs: state.createdAtMs,
+    };
+    await saveExpenseState(auth.db, auth.userId, chatId, back);
+    await sendMessage(cfg, chatId, savedMessageText(state.expense), buildSavedKeyboard());
+    return;
+  }
+
+  // Abrir o menu de campos a corrigir.
+  if (data === `${SAVE_FIX_PREFIX}fix`) {
+    await sendMessage(cfg, chatId, `O que você quer corrigir?\n\n${savedOneLiner(state.expense)}`, buildFixFieldKeyboard());
+    return;
+  }
+
+  // Escolher o campo: pergunta o novo valor (categoria usa botões).
+  if (data.startsWith(`${SAVE_FIX_PREFIX}field:`)) {
+    const field = data.slice(`${SAVE_FIX_PREFIX}field:`.length);
+    if (field !== "amount" && field !== "description" && field !== "category" && field !== "date") return;
+    const fixing: ExpenseSaveState = {
+      kind: "fixing",
+      transactionId: state.transactionId,
+      expense: state.expense,
+      field,
+      createdAtMs: state.createdAtMs,
+    };
+    await saveExpenseState(auth.db, auth.userId, chatId, fixing);
+    if (field === "category") {
+      await sendMessage(cfg, chatId, fieldPrompt(field), buildFixCategoryKeyboard(state.expense.type));
+    } else {
+      await sendMessage(cfg, chatId, fieldPrompt(field));
+    }
+    return;
+  }
+
+  // Aplicar a categoria escolhida nos botões.
+  if (data.startsWith(`${SAVE_FIX_PREFIX}setcat:`)) {
+    const category = data.slice(`${SAVE_FIX_PREFIX}setcat:`.length);
+    if (!isCategoryForExpense(state.expense, category)) return; // escolha inválida: ignora.
+    await applyFixAndShow(cfg, auth, jwt, chatId, state, { category });
+    return;
+  }
+}
+
+/** Aplica um patch à transação salva (auditado) e mostra o registro atualizado. */
+async function applyFixAndShow(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  state: ExpenseSaveState,
+  patch: FixPatch
+): Promise<void> {
+  const result = await runAudited(
+    "update_transaction",
+    authHeader(jwt),
+    patch as unknown as Record<string, unknown>,
+    { id: state.transactionId },
+    updateTransaction
+  );
+  if (result.status === 404) {
+    await deleteExpenseState(auth.db, auth.userId, chatId);
+    await sendMessage(cfg, chatId, "Não encontrei mais esse lançamento — pode ter sido excluído no app.");
+    return;
+  }
+  if (result.status !== 200) {
+    const body = result.json as { error?: string };
+    await sendMessage(cfg, chatId, `Não consegui corrigir: ${body.error ?? "erro desconhecido"}`);
+    return;
+  }
+  const updated = applyFixPatch(state.expense, patch);
+  await saveExpenseState(auth.db, auth.userId, chatId, {
+    kind: "saved",
+    transactionId: state.transactionId,
+    expense: updated,
+    createdAtMs: state.createdAtMs,
+  });
+  await sendMessage(cfg, chatId, savedMessageText(updated), buildSavedKeyboard());
+}
+
+/** Texto enviado enquanto corrige um campo: lê o novo valor e aplica. */
+async function handleFixValue(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  state: ExpenseSaveState,
+  text: string
+): Promise<void> {
+  if (state.kind !== "fixing") return;
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode corrigir lançamentos. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+  if (state.field === "category") {
+    await sendMessage(cfg, chatId, fieldPrompt("category"), buildFixCategoryKeyboard(state.expense.type));
+    return;
+  }
+  const parsed = parseFixValue(state.field, text, state.expense);
+  if ("error" in parsed) {
+    await sendMessage(cfg, chatId, `${parsed.error}\n\nTente de novo — ou envie /cancelar para sair sem mudar nada.`);
+    return;
+  }
+  await applyFixAndShow(cfg, auth, jwt, chatId, state, parsed.patch);
 }
 
 // --- Vínculo: /vincular CÓDIGO ----------------------------------------------
@@ -1306,8 +1516,7 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
   await sendMessage(
     cfg,
     chatId,
-    "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”.\n" +
-      "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas sobre o mês, como “quanto gastei esse mês?”.\n\n" +
+    "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”. Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas sobre o mês, como “quanto gastei esse mês?”.\n\n" +
       "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
   );
   // Oferece o onboarding (v1.5) na primeira vez que vincula — só para
@@ -1390,7 +1599,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         cfg,
         chatId,
         "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
-          "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
+          "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
           "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
       );
       return;
@@ -1399,7 +1608,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -1435,6 +1644,25 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           cfg,
           chatId,
           "Você está no meio da configuração — conclua (ou envie /cancelar) para voltar a registrar gastos por foto, voz ou extrato."
+        );
+        return;
+      }
+    }
+
+    // Correção de um gasto salvo (v1.8.0): o texto responde ao campo
+    // em correção e foto/voz/documento não são gastos — pede para
+    // concluir ou cancelar primeiro, sem perder o lançamento salvo.
+    const fixState = await getExpenseState(auth.db, auth.userId, chatId);
+    if (fixState?.kind === "fixing") {
+      if (msg.text) {
+        await handleFixValue(cfg, auth, jwt, chatId, fixState, msg.text);
+        return;
+      }
+      if (msg.photo?.length || msg.voice || msg.document) {
+        await sendMessage(
+          cfg,
+          chatId,
+          "Você está corrigindo um lançamento — envie o novo valor (ou /cancelar para sair sem mudar nada)."
         );
         return;
       }

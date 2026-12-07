@@ -50,8 +50,8 @@ Usuário (Telegram)
         │   extrato com extração local + texto mascarado; nenhum byte
         │   de imagem/áudio/documento é persistido
         ├─> Gemini (extrai o gasto como JSON; custo medido em ai_usage)
-        ├─> Confirmação com botões inline (rascunho em telegram_pending,
-        │   só salva após Confirmar; expira em 30 minutos)
+        ├─> Salva na hora (v1.8.0); [Corrigir] [Desfazer] por 30 min
+        │   (estado em telegram_pending; sem confirmação prévia)
         └─> Back-end serverless (rotas src/app/api/*, JWT do usuário)
               │  Valida o JWT de novo, valida os dados (zod), resolve a
               │  casa e a permissão (can_add), grava UMA linha em
@@ -76,7 +76,7 @@ acesso ao Dashboard do Supabase, nem acesso direto às tabelas.
 | Frontend (`src/`, Next.js App Router + TypeScript) | Vercel | Resumo, Lançamentos, Orçamentos, Metas, Auditoria (leitura), Casa (convites e membros) e Conta (troca de senha e vínculo do Telegram); login Supabase Auth |
 | Banco (`supabase/migrations/0001_init.sql` a `0005_households.sql`) | Supabase | `profiles`, `transactions`, `budgets`, `goals`, `audit_logs`, `ai_usage`, `telegram_pending`, `households`, `household_members`, `household_invites`, `telegram_links` e `telegram_link_codes`, com RLS |
 | Backend (`src/app/api/*`, núcleo em `src/lib/server/backend.ts`) | Vercel Functions | Valida JWT e dados, resolve a casa e a permissão, executa as operações no Supabase com o JWT do usuário, grava auditoria e medição de custo de IA |
-| Bot do Telegram (webhook `src/app/api/telegram/webhook`, lógica em `src/lib/server/telegramBot.ts`) | Vercel Functions | Entende gastos por texto, foto ou voz (Gemini), pede confirmação e salva pelo backend; vínculo por chat no banco (`/vincular`) |
+| Bot do Telegram (webhook `src/app/api/telegram/webhook`, lógica em `src/lib/server/telegramBot.ts`) | Vercel Functions | Entende gastos por texto, foto ou voz (Gemini), salva na hora e permite corrigir/desfazer por 30 min, pelo backend; vínculo por chat no banco (`/vincular`) |
 | Backend Express (`backend/`) — modo local | Local (`:3002`) | Mesmo núcleo do backend serverless, como servidor Express, para validação local |
 | Bot polling (`telegram-bot/`) — modo local | Local | Mesmo fluxo do webhook, com polling e contador diário em arquivo, para validação local — **modo single-user legado desde a v1.4** (vínculo por env, um usuário só) |
 | MCP (`mcp-server/`, TypeScript) — opcional | Não hospedado por padrão | 8 ferramentas MCP, autenticadas por JWT; só chama o backend |
@@ -139,12 +139,12 @@ financas-vercel-supabase-mcp/
 │       ├── types.ts / format.ts / categories.ts
 │       └── server/
 │           ├── backend.ts    # NÚCLEO do back-end: JWT, RLS, auditoria, ai_usage, telegram_pending
-│           └── telegramBot.ts # lógica do bot webhook: Gemini, confirmação, JWT renovado
+│           └── telegramBot.ts # lógica do bot webhook: Gemini, salvar na hora + corrigir/desfazer, JWT renovado
 ├── supabase/
 │   ├── migrations/0001_init.sql                     # tabelas + RLS + trigger de profiles
 │   ├── migrations/0002_audit.sql                    # audit_logs + RLS (append-only)
 │   ├── migrations/0003_ai_usage.sql                 # ai_usage + RLS (append-only)
-│   ├── migrations/0004_telegram_pending.sql         # telegram_pending + RLS (rascunhos do webhook)
+│   ├── migrations/0004_telegram_pending.sql         # telegram_pending + RLS (estado do gasto salvo no webhook)
 │   ├── migrations/0005_households.sql               # casas, convites, vínculos do bot + RLS por casa (v1.4)
 │   └── seed.sql                                     # vazio, de propósito
 ├── backend/                                         # MODO LOCAL (Express, mesmo núcleo)
@@ -207,7 +207,7 @@ Regras:
    trigger que cria o `profiles` de cada usuário no cadastro. A segunda
    cria `audit_logs` com RLS append-only. A terceira cria `ai_usage`
    (medição de custo de IA por usuário) com RLS append-only. A quarta
-   cria `telegram_pending` (rascunhos aguardando confirmação no webhook)
+   cria `telegram_pending` (estado do gasto salvo no webhook)
    com RLS próprio. A quinta cria as casas compartilhadas (v1.4):
    `households`, `household_members`, `household_invites`, `telegram_links`
    e `telegram_link_codes`, adiciona `household_id` às tabelas de dados e
@@ -299,8 +299,8 @@ O bot NÃO usa polling na Vercel. O Telegram chama o webhook a cada
 mensagem ou botão clicado. A rota valida o header
 `X-Telegram-Bot-Api-Secret-Token` contra `TELEGRAM_WEBHOOK_SECRET`:
 sem o segredo (ou divergente), recusa tudo com 401. O fluxo é o mesmo
-do bot local — Gemini, confirmação com botões inline, JWT renovado do
-vínculo — mas o rascunho aguardando confirmação fica na tabela
+do bot local — Gemini, salva na hora com corrigir/desfazer, JWT
+renovado do vínculo — mas o estado do gasto salvo fica na tabela
 `telegram_pending` (migração 0004), porque o webhook não tem memória
 entre invocações, e o freio diário conta as linhas de `ai_usage` do dia
 (em vez de arquivo local).
@@ -408,15 +408,14 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3, bot mais humano na v1.7, vínculo que não desconecta na v1.7.1)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3, bot mais humano na v1.7, vínculo que não desconecta na v1.7.1, salvar na hora e corrigir/desfazer na v1.8.0)
 
-O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
-entendeu e só salva depois da confirmação nos botões inline. Ele chama
+O bot entende gastos por texto, foto ou voz com o Gemini e SALVA NA HORA (v1.8.0): depois de salvar, mostra o lançamento com os botões [Corrigir] [Desfazer], válidos por 30 minutos — Corrigir abre valor/descrição/categoria/data e cada valor novo atualiza a transação (auditado como `update_transaction`); Desfazer apaga a transação (auditado como `delete_transaction`). A importação de extrato continua pedindo confirmação antes de importar. Ele chama
 o back-end direto (`POST /api/transactions`, com o JWT do usuário) —
 o MCP não está no caminho. Dois modos, mesmo fluxo (detalhes e setup no
 `telegram-bot/README.md`):
 - **Webhook na Vercel (padrão, v1.3):** `POST /api/telegram/webhook`,
-  sem polling, rascunho em `telegram_pending` (migração 0004), vínculo
+  sem polling, estado do gasto salvo em `telegram_pending` (migração 0004), vínculo
   por chat no banco (migração 0005, comando `/vincular`).
 - **Polling local (`telegram-bot/`):** para validação local, rascunho em
   memória e contador diário em arquivo — **single-user legado** (vínculo
@@ -735,10 +734,12 @@ Desenho (em `supabase/migrations/0001_init.sql`, `0002_audit.sql`,
 - Políticas de dados (`transactions`, `budgets`, `goals`): leitura para
   membros da casa (`is_household_member(household_id)`); escrita só para
   membros com `can_add` (`can_household_write(household_id)`).
+- **Salvar na hora + corrigir/desfazer (v1.8.0):** o gasto único não pede mais confirmação antes de salvar: o bot salva imediatamente (auditado como `create_transaction`) e responde "Salvei ✅" com [Corrigir] [Desfazer], válidos por 30 minutos. Corrigir mostra [Valor] [Descrição] [Categoria] [Data] (+ [Concluir]); cada valor novo atualiza a transação pelo `PATCH /api/transactions/:id` (auditado como `update_transaction`, com RLS/casa e `can_add`) e o bot mostra o registro atualizado com os botões de novo; /cancelar sai da correção sem apagar nada. Desfazer apaga a transação (auditado como `delete_transaction`). Se a janela passar, o bot avisa que dá para editar/excluir pelo app. O estado vive em `telegram_pending` (webhook) ou em memória (bot legado) — sem migração nova. "Faltou o valor", erro de parse, extrato/importação e onboarding não mudam; viewer continua bloqueado antes de salvar.
+
 - Em `audit_logs` e `ai_usage`, só `SELECT` e `INSERT` — sem
   update/delete, para o log e a medição serem imutáveis. Em
   `telegram_pending`, `SELECT`/`INSERT`/`DELETE` próprios — sem update;
-  o rascunho é consumido (apagado) ao confirmar, cancelar ou expirar.
+  o estado do gasto salvo é apagado ao desfazer ou ao expirar (30 minutos).
   Em `telegram_link_codes`, só `INSERT` próprio — ninguém lê códigos via
   API; só a função `consume_link_code` (SECURITY DEFINER) lê e apaga.
 - Sem política, o Postgres nega tudo — inclusive para a chave anon sem JWT.
@@ -879,7 +880,7 @@ frontend (`:3000`). O MCP (`:3001`) só entra se for usar um cliente MCP.
 - Deploy: o deploy acontece sozinho ao subir o código para o GitHub
   (a Vercel redeploya o `main`). Depois, vincular o Telegram pelo app
   (Conta > Vincular Telegram, depois `/vincular CÓDIGO` no bot), validar
-  fim a fim no Telegram (enviar um gasto, confirmar, conferir no app) e
+  fim a fim no Telegram (enviar um gasto, conferir no app, testar corrigir/desfazer) e
   rodar a verificação de RLS, auditoria, custo de IA e casa compartilhada
   da seção 6 antes de lançar dados reais — incluindo o fluxo de convite
   com uma segunda conta.

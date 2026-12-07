@@ -4,7 +4,7 @@
     "@supabase/supabase-js": "^2.47.0",
     "node-telegram-bot-api": "^0.66.0"
   },
-  "description": "Bot do Telegram do Gerenciamento Financeiro. Entende gastos por texto, foto ou voz com o Gemini, pede confirma\u00e7\u00e3o e salva pelo back-end (JWT do usu\u00e1rio, RLS). Nunca usa service_role e nunca guarda JWT em disco.",
+  "description": "Bot do Telegram do Gerenciamento Financeiro. Entende gastos por texto, foto ou voz com o Gemini, salva na hora e permite corrigir ou desfazer, pelo back-end (JWT do usuário, RLS). Nunca usa service_role e nunca guarda JWT em disco.",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/node-telegram-bot-api": "^0.61.0",
@@ -21,7 +21,7 @@
     "dev": "tsx watch src/index.ts",
     "link": "tsx src/link.ts",
     "start": "node dist/index.js",
-    "test": "tsx --test tests/parse.test.ts tests/onboarding.test.ts tests/anonymize.test.ts tests/statement.test.ts tests/ocr.test.ts tests/geminiRetry.test.ts tests/importFix.test.ts tests/conversation.test.ts",
+    "test": "tsx --test tests/parse.test.ts tests/onboarding.test.ts tests/anonymize.test.ts tests/statement.test.ts tests/ocr.test.ts tests/geminiRetry.test.ts tests/importFix.test.ts tests/conversation.test.ts tests/refreshLock.test.ts tests/saveFix.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "version": "1.0.0"

@@ -72,10 +72,12 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js";
+import { isValidCategory } from "../../../telegram-bot/src/categories.js";
+import { isSaveStateExpired, normalizeSaveState, type ExpenseSaveState } from "../../../telegram-bot/src/saveFix.js";
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.7.2";
+export const BACKEND_VERSION = "1.8.0";
 
 export class HttpError extends Error {
   status: number;
@@ -290,6 +292,14 @@ export const addGoalSchema = z.object({
   deadline: z.string().regex(DATE_RE).optional(),
 });
 export const updateGoalSchema = z.object({ amount: z.number() });
+export const updateTransactionSchema = z
+  .object({
+    amount: z.number().positive().optional(),
+    description: z.string().min(1).max(200).optional(),
+    category: z.string().min(1).optional(),
+    date: z.string().regex(DATE_RE).optional(),
+  })
+  .refine((o) => Object.keys(o).length > 0, { message: "Nada para atualizar." });
 export const uuidParamSchema = z.object({ id: z.string().regex(UUID_RE) });
 export const aiUsageSchema = z.object({
   source: z.string().min(1),
@@ -437,6 +447,42 @@ export const deleteTransaction: Handler = async (auth, _body, params) => {
   if (error) throw new Error(error.message);
   if (!count) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
   return { entityType: "transaction", entityId: id, result: { deleted: id } };
+};
+
+/** Atualiza UM lançamento da casa (v1.8.0 — correção do bot): só os
+ * campos enviados; a categoria é validada para o tipo do lançamento. */
+export const updateTransaction: Handler = async (auth, body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const patch = updateTransactionSchema.parse(body ?? {});
+  const { data: current, error: e1 } = await auth.db
+    .from("transactions")
+    .select("type, category")
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .single();
+  if (e1 || !current) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
+  if (patch.category !== undefined) {
+    const type = (current as { type: string }).type;
+    if (type !== "receita" && type !== "despesa") throw httpError(400, "Tipo do lançamento inválido.");
+    if (!isValidCategory(type, patch.category)) {
+      throw httpError(400, `Categoria inválida para ${type === "receita" ? "receita" : "despesa"}.`);
+    }
+  }
+  if (patch.date !== undefined) {
+    const d = new Date(`${patch.date}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) throw httpError(400, "Data inválida.");
+  }
+  const { data, error } = await auth.db
+    .from("transactions")
+    .update(patch)
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .select()
+    .single();
+  if (error) throw new Error(error.message);
+  if (!data) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
+  return { entityType: "transaction", entityId: id, result: data };
 };
 
 export const setBudget: Handler = async (auth, body) => {
@@ -615,14 +661,9 @@ export const logAiUsage: Handler = async (auth, body) => {
   return { entityType: "ai_usage", entityId: (data as { id: string }).id, result: data };
 };
 
-// --- Confirmações pendentes do bot do Telegram ----------------------------
-// O webhook serverless não tem memória entre invocações (cada chamada
-// pode cair numa instância diferente), então o gasto aguardando
-// confirmação vive no Supabase (tabela telegram_pending, migração 0004):
-// um por (usuário, chat), com expiração de 30 minutos. RLS: só o próprio
-// usuário lê/insere/apaga as suas linhas.
-export const PENDING_EXPIRY_MINUTES = 30;
-
+// --- Gasto salvo: corrigir/desfazer (v1.8.0) --------------------------------
+// Forma de UM lançamento (gasto único ou item de extrato). Usada pelo
+// rascunho de importação e pelo estado de gasto salvo do bot.
 export interface PendingExpense {
   type: "receita" | "despesa";
   description: string;
@@ -633,27 +674,48 @@ export interface PendingExpense {
   needsType?: boolean;
   needsCategory?: boolean;
 }
+// O webhook serverless não tem memória entre invocações (cada chamada
+// pode cair numa instância diferente), então o gasto JÁ SALVO vive no
+// Supabase (tabela telegram_pending, migração 0004): um por (usuário,
+// chat), com expiração de 30 minutos. A coluna jsonb `expense` guarda
+// o estado (kind "saved" | "fixing", id da transação salva, gasto e
+// campo em correção) — o formato é livre, sem migração nova. RLS: só o
+// próprio usuário lê/insere/apaga as suas linhas. O bot de polling
+// local guarda o mesmo estado num Map em memória.
+// O fluxo antigo (rascunho aguardando confirmação, sem salvar) foi
+// removido na v1.8.0: estados antigos sem `kind` são tratados como
+// expirados (normalizeSaveState devolve null e a linha é apagada).
+export const SAVE_FIX_EXPIRY_MINUTES = 30;
 
-export async function savePendingExpense(
+export type { ExpenseSaveState } from "../../../telegram-bot/src/saveFix.js";
+
+/** Grava (ou substitui) o estado do último gasto salvo do chat. */
+export async function saveExpenseState(
   db: SupabaseClient,
   userId: string,
   chatId: number,
-  expense: PendingExpense
+  state: ExpenseSaveState
 ): Promise<void> {
   const { error } = await db
     .from("telegram_pending")
     .upsert(
-      { user_id: userId, chat_id: chatId, expense },
+      { user_id: userId, chat_id: chatId, expense: state },
       { onConflict: "user_id,chat_id" }
     );
   if (error) throw new Error(error.message);
 }
 
-export async function takePendingExpense(
+/**
+ * Lê o estado SEM apagar (a correção lê várias vezes). null quando não
+ * há estado, quando expirou ou quando o formato é do fluxo antigo —
+ * nesses casos a linha é apagada para não ficar lixo. A expiração usa
+ * o created_at da linha (autoritativo no servidor).
+ */
+export async function getExpenseState(
   db: SupabaseClient,
   userId: string,
   chatId: number
-): Promise<PendingExpense | null> {
+): Promise<ExpenseSaveState | null> {
   const { data, error } = await db
     .from("telegram_pending")
     .select("expense,created_at")
@@ -661,12 +723,20 @@ export async function takePendingExpense(
     .eq("chat_id", chatId)
     .single();
   if (error || !data) return null;
-  const createdAt = new Date((data as { created_at: string }).created_at).getTime();
-  const expired = Date.now() - createdAt > PENDING_EXPIRY_MINUTES * 60_000;
-  // Consome de qualquer jeito: expirado não pode ser confirmado depois.
-  await db.from("telegram_pending").delete().eq("user_id", userId).eq("chat_id", chatId);
-  if (expired) return null;
-  return (data as { expense: PendingExpense }).expense;
+  const row = data as { expense: unknown; created_at: string };
+  const createdAtMs = new Date(row.created_at).getTime();
+  const state = normalizeSaveState({ ...(row.expense as Record<string, unknown>), createdAtMs });
+  if (!state || isSaveStateExpired(state)) {
+    await db.from("telegram_pending").delete().eq("user_id", userId).eq("chat_id", chatId);
+    return null;
+  }
+  return state;
+}
+
+/** Apaga o estado (após desfazer, ou quando o prazo passa). */
+export async function deleteExpenseState(db: SupabaseClient, userId: string, chatId: number): Promise<void> {
+  const { error } = await db.from("telegram_pending").delete().eq("user_id", userId).eq("chat_id", chatId);
+  if (error) throw new Error(error.message);
 }
 
 // --- Anonimização: identificadores conhecidos (v1.6) ----------------------

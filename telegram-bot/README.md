@@ -1,12 +1,13 @@
 # Bot do Telegram — Gerenciamento Financeiro
 
-Entende gastos por **texto, foto ou voz** com o Gemini, pede confirmação
-e salva pelo back-end (JWT do usuário, RLS). O MCP **não** está no
-caminho: o bot chama `POST /api/transactions` no back-end direto.
+Entende gastos por **texto, foto ou voz** com o Gemini, salva na hora
+e permite corrigir ou desfazer (v1.8.0), pelo back-end (JWT do usuário,
+RLS). O MCP **não** está no caminho: o bot chama `POST /api/transactions`
+no back-end direto.
 
 ## Dois modos — mesmo fluxo
 
-| Modo | Onde | Como recebe | Rascunho aguardando confirmação | Freio diário | Vínculo |
+| Modo | Onde | Como recebe | Gasto salvo (corrigir/desfazer, 30 min) | Freio diário | Vínculo |
 | --- | --- | --- | --- | --- | --- |
 | **Webhook (padrão, v1.3)** | Vercel Functions (`src/app/api/telegram/webhook`) | `POST /api/telegram/webhook` do Telegram | Tabela `telegram_pending` (migração 0004), expira em 30 min | Linhas de `ai_usage` criadas hoje | Por chat, no banco (`telegram_links`, via `/vincular`, v1.4) |
 | **Polling (local)** | `telegram-bot/` na sua máquina | Polling na Bot API | Memória (Map) | Arquivo `data/daily-usage.json` | Por env, um usuário só (`TELEGRAM_LINKED_REFRESH_TOKEN_ENC`, legado) |
@@ -17,9 +18,10 @@ caminho: o bot chama `POST /api/transactions` no back-end direto.
 > CÓDIGO` no bot). Não use o polling para atender mais de uma pessoa.
 
 A lógica é a mesma nos dois modos (mesmo prompt do Gemini, mesmas
-categorias, mesma confirmação com botões, mesmo registro de uso).
-Só muda o transporte e onde o rascunho e o contador vivem — porque
-função serverless não tem memória nem disco persistente entre chamadas.
+categorias, mesmo salvar na hora com corrigir/desfazer, mesmo registro
+de uso). Só muda o transporte e onde o estado do gasto salvo e o
+contador vivem — porque função serverless não tem memória nem disco
+persistente entre chamadas.
 
 ## Como funciona (v1.6: anonimizado)
 
@@ -34,9 +36,9 @@ Você no Telegram (texto / foto da nota / voz / extrato)
      mascarado, e só o texto mascarado vai ao Gemini
   -> Gemini devolve JSON: {type, description, amount, category, date}
      (ou a lista, no caso do extrato)
-  -> Bot mostra o que entendeu e pede confirmação (botões inline)
-  -> Confirmar: POST /api/transactions (ou /api/transactions/import)
-     no back-end com o JWT do usuário
+  -> Gasto único: salva NA HORA (POST /api/transactions no back-end
+     com o JWT do usuário) e mostra [Corrigir] [Desfazer] por 30 min
+  -> Extrato: mostra o resumo e só importa após [Importar tudo ✅]
   -> Supabase com RLS + linha em audit_logs (gravada pelo back-end)
 ```
 

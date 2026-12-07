@@ -4,8 +4,8 @@
  * Fluxo (MCP fora do caminho crítico — o bot fala direto com o back-end):
  *   Telegram (texto / foto / voz)
  *     -> Gemini (extrai o gasto como JSON estruturado)
- *     -> Confirmação com botões inline (Confirmar / Cancelar)
- *     -> POST /api/transactions no back-end, com o JWT do usuário
+ *     -> SALVA NA HORA no back-end, com o JWT do usuário
+ *     -> botões inline [Corrigir] [Desfazer] por 30 minutos (v1.8.0)
  *     -> Supabase com RLS + linha em audit_logs (gravada pelo back-end)
  *
  * Cada chamada ao Gemini é registrada em POST /api/ai-usage (modelo,
@@ -53,10 +53,24 @@ import {
 import { withGeminiRetry } from "./geminiRetry.js";
 import { decryptRefreshToken } from "./linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "./ocr.js";
+import {
+  SAVE_FIX_PREFIX,
+  applyFixPatch,
+  buildFixCategoryKeyboard,
+  buildFixFieldKeyboard,
+  buildSavedKeyboard,
+  fieldPrompt,
+  isCategoryForExpense,
+  isSaveStateExpired,
+  parseFixValue,
+  savedMessageText,
+  savedOneLiner,
+  type ExpenseSaveState,
+  type FixPatch,
+} from "./saveFix.js";
 import { DailyUsageStore } from "./usage.js";
 import { estimateCostUsd } from "./pricing.js";
 import {
-  formatExpense,
   geminiPrompt,
   geminiStatementPrompt,
   geminiTranscribePrompt,
@@ -213,7 +227,33 @@ async function backendAddTransaction(jwt: string, expense: ParsedExpense) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `POST /api/transactions falhou (${res.status}).`);
   }
-  return res.json() as Promise<{ id: string }>;
+  // O back-end devolve a linha inserida (com o id da transação).
+  return res.json() as Promise<{ id: string } & Record<string, unknown>>;
+}
+
+/** PATCH /api/transactions/:id (v1.8.0 — correção do bot). */
+async function backendUpdateTransaction(jwt: string, id: string, patch: FixPatch): Promise<void> {
+  const res = await fetch(`${BACKEND_URL}/api/transactions/${id}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `PATCH /api/transactions/${id} falhou (${res.status}).`);
+  }
+}
+
+/** DELETE /api/transactions/:id (v1.8.0 — desfazer do bot). */
+async function backendDeleteTransaction(jwt: string, id: string): Promise<void> {
+  const res = await fetch(`${BACKEND_URL}/api/transactions/${id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `DELETE /api/transactions/${id} falhou (${res.status}).`);
+  }
 }
 
 async function backendImportTransactions(jwt: string, transactions: ParsedExpense[]) {
@@ -263,7 +303,21 @@ if (TELEGRAM_WEBHOOK_URL) {
   });
 }
 
-const pending = new Map<number, ParsedExpense>();
+// Gasto JÁ SALVO (v1.8.0): estado para corrigir/desfazer por 30 min.
+// O webhook guarda o mesmo estado na tabela telegram_pending; aqui,
+// bot de polling com um só usuário, fica num Map em memória.
+const savedStates = new Map<number, ExpenseSaveState>();
+
+/** Lê o estado do chat (null quando não há ou a janela passou). */
+function getSavedState(chatId: number): ExpenseSaveState | null {
+  const state = savedStates.get(chatId);
+  if (!state) return null;
+  if (isSaveStateExpired(state)) {
+    savedStates.delete(chatId);
+    return null;
+  }
+  return state;
+}
 
 function isAllowed(chatId: number): boolean {
   return String(chatId) === TELEGRAM_CHAT_ID;
@@ -421,16 +475,23 @@ async function handleExpenseInput(
     return;
   }
 
-  pending.set(chatId, parsed.expense);
-  await bot.sendMessage(chatId, `É isso? Confirma pra mim:\n\n${formatExpense(parsed.expense)}`, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Confirmar", callback_data: "confirm" },
-          { text: "❌ Cancelar", callback_data: "cancel" },
-        ],
-      ],
-    },
+  // v1.8.0: salva na hora (com auditoria) e guarda o estado por
+  // 30 minutos para corrigir ou desfazer. Sem confirmação prévia.
+  let saved: { id: string };
+  try {
+    saved = await backendAddTransaction(jwt, parsed.expense);
+  } catch (err) {
+    await bot.sendMessage(chatId, `Não consegui salvar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+    return;
+  }
+  savedStates.set(chatId, {
+    kind: "saved",
+    transactionId: saved.id,
+    expense: parsed.expense,
+    createdAtMs: Date.now(),
+  });
+  await bot.sendMessage(chatId, savedMessageText(parsed.expense), {
+    reply_markup: { inline_keyboard: buildSavedKeyboard() },
   });
 }
 
@@ -669,7 +730,7 @@ bot.onText(/\/start/, async (msg) => {
   await bot.sendMessage(
     msg.chat.id,
     "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
-      "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
+      "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
       "Comandos: /uso — seu uso de IA no mês."
   );
 });
@@ -678,7 +739,7 @@ bot.onText(/\/ajuda/, async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   await bot.sendMessage(
     msg.chat.id,
-    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
+    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês."
   );
 });
 
@@ -697,6 +758,22 @@ bot.onText(/\/uso/, async (msg) => {
   } catch (err) {
     await bot.sendMessage(msg.chat.id, err instanceof Error ? err.message : "Erro ao consultar o uso.");
   }
+});
+
+bot.onText(/\/cancelar/, async (msg) => {
+  if (!isAllowed(msg.chat.id)) return;
+  const state = getSavedState(msg.chat.id);
+  if (state?.kind === "fixing") {
+    savedStates.set(msg.chat.id, {
+      kind: "saved",
+      transactionId: state.transactionId,
+      expense: state.expense,
+      createdAtMs: state.createdAtMs,
+    });
+    await bot.sendMessage(msg.chat.id, "Saí da correção — o lançamento continua salvo.");
+    return;
+  }
+  await bot.sendMessage(msg.chat.id, "Nada para cancelar.");
 });
 
 // Correção do que falta na importação (v1.6.3): callbacks "imp_fix:*".
@@ -808,32 +885,175 @@ bot.on("callback_query", async (query) => {
     }
     return;
   }
-  const expense = pending.get(chatId);
-  if (!expense) {
-    await bot.sendMessage(chatId, "Nada para confirmar — pode mandar o gasto de novo?");
+  // Corrigir/desfazer o gasto salvo (v1.8.0).
+  if (query.data?.startsWith(SAVE_FIX_PREFIX)) {
+    await handleSaveFixCallback(chatId, query);
     return;
   }
-  if (query.data === "cancel") {
-    pending.delete(chatId);
-    await bot.sendMessage(chatId, "Beleza, cancelei — nada foi salvo.");
+  // Botões do fluxo antigo (pré-v1.8.0): a confirmação não existe mais.
+  if (query.data === "confirm" || query.data === "cancel") {
+    const state = getSavedState(chatId);
+    if (state) {
+      await bot.sendMessage(chatId, "Esse botão é do fluxo antigo — o gasto mais recente já está salvo. Use Corrigir ou Desfazer na mensagem dele.");
+    } else if (query.data === "cancel") {
+      await bot.sendMessage(chatId, "Beleza, cancelei — nada foi salvo.");
+    } else {
+      await bot.sendMessage(chatId, "Esse pedido de confirmação expirou — pode mandar o gasto de novo?");
+    }
     return;
-  }
-  if (query.data !== "confirm") return;
-  pending.delete(chatId);
-  try {
-    const jwt = await getJwt();
-    await backendAddTransaction(jwt, expense);
-    await bot.sendMessage(chatId, `Salvo! ✅\n\n${formatExpense(expense)}`);
-  } catch (err) {
-    await bot.sendMessage(chatId, `Não consegui salvar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
   }
 });
+
+// --- Corrigir/desfazer o gasto salvo (v1.8.0) ---------------------------
+// Callbacks "sv:*": o gasto já foi salvo; o estado vive no Map por
+// 30 minutos. [Desfazer] apaga a transação (auditado); [Corrigir]
+// abre o menu de campos e cada valor novo atualiza a transação
+// (auditado). /cancelar sai do modo de correção sem apagar.
+async function handleSaveFixCallback(
+  chatId: number,
+  query: { data?: string; message?: { message_id: number } }
+): Promise<void> {
+  const data = query.data ?? "";
+  const state = getSavedState(chatId);
+  if (!state) {
+    await bot.sendMessage(chatId, "O prazo para corrigir ou desfazer passou (30 minutos) — dá para editar ou excluir o lançamento pelo app.");
+    return;
+  }
+
+  // Desfazer: apaga a transação salva.
+  if (data === `${SAVE_FIX_PREFIX}undo`) {
+    try {
+      const jwt = await getJwt();
+      await backendDeleteTransaction(jwt, state.transactionId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "erro desconhecido";
+      if (msg.includes("(404)")) {
+        savedStates.delete(chatId);
+        await bot.sendMessage(chatId, "Não encontrei mais esse lançamento — pode ter sido excluído no app.");
+        return;
+      }
+      await bot.sendMessage(chatId, `Não consegui desfazer: ${msg}`);
+      return;
+    }
+    savedStates.delete(chatId);
+    await bot.sendMessage(chatId, "Pronto, desfiz — o lançamento foi apagado.");
+    return;
+  }
+
+  // Concluir: volta ao resumo do gasto salvo (sai do modo de correção).
+  if (data === `${SAVE_FIX_PREFIX}back`) {
+    savedStates.set(chatId, {
+      kind: "saved",
+      transactionId: state.transactionId,
+      expense: state.expense,
+      createdAtMs: state.createdAtMs,
+    });
+    await bot.sendMessage(chatId, savedMessageText(state.expense), {
+      reply_markup: { inline_keyboard: buildSavedKeyboard() },
+    });
+    return;
+  }
+
+  // Abrir o menu de campos a corrigir.
+  if (data === `${SAVE_FIX_PREFIX}fix`) {
+    await bot.sendMessage(chatId, `O que você quer corrigir?\n\n${savedOneLiner(state.expense)}`, {
+      reply_markup: { inline_keyboard: buildFixFieldKeyboard() },
+    });
+    return;
+  }
+
+  // Escolher o campo: pergunta o novo valor (categoria usa botões).
+  if (data.startsWith(`${SAVE_FIX_PREFIX}field:`)) {
+    const field = data.slice(`${SAVE_FIX_PREFIX}field:`.length);
+    if (field !== "amount" && field !== "description" && field !== "category" && field !== "date") return;
+    savedStates.set(chatId, {
+      kind: "fixing",
+      transactionId: state.transactionId,
+      expense: state.expense,
+      field,
+      createdAtMs: state.createdAtMs,
+    });
+    if (field === "category") {
+      await bot.sendMessage(chatId, fieldPrompt(field), {
+        reply_markup: { inline_keyboard: buildFixCategoryKeyboard(state.expense.type) },
+      });
+    } else {
+      await bot.sendMessage(chatId, fieldPrompt(field));
+    }
+    return;
+  }
+
+  // Aplicar a categoria escolhida nos botões.
+  if (data.startsWith(`${SAVE_FIX_PREFIX}setcat:`)) {
+    const category = data.slice(`${SAVE_FIX_PREFIX}setcat:`.length);
+    if (!isCategoryForExpense(state.expense, category)) return; // escolha inválida: ignora.
+    await applyFixAndShow(chatId, state, { category });
+    return;
+  }
+}
+
+/** Aplica um patch à transação salva (auditado) e mostra o registro atualizado. */
+async function applyFixAndShow(chatId: number, state: ExpenseSaveState, patch: FixPatch): Promise<void> {
+  try {
+    const jwt = await getJwt();
+    await backendUpdateTransaction(jwt, state.transactionId, patch);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "erro desconhecido";
+    if (msg.includes("(404)")) {
+      savedStates.delete(chatId);
+      await bot.sendMessage(chatId, "Não encontrei mais esse lançamento — pode ter sido excluído no app.");
+      return;
+    }
+    await bot.sendMessage(chatId, `Não consegui corrigir: ${msg}`);
+    return;
+  }
+  const updated = applyFixPatch(state.expense, patch);
+  savedStates.set(chatId, {
+    kind: "saved",
+    transactionId: state.transactionId,
+    expense: updated,
+    createdAtMs: state.createdAtMs,
+  });
+  await bot.sendMessage(chatId, savedMessageText(updated), {
+    reply_markup: { inline_keyboard: buildSavedKeyboard() },
+  });
+}
+
+/** Texto enviado enquanto corrige um campo: lê o novo valor e aplica. */
+async function handleFixValue(chatId: number, state: ExpenseSaveState, text: string): Promise<void> {
+  if (state.kind !== "fixing") return;
+  if (state.field === "category") {
+    await bot.sendMessage(chatId, fieldPrompt("category"), {
+      reply_markup: { inline_keyboard: buildFixCategoryKeyboard(state.expense.type) },
+    });
+    return;
+  }
+  const parsed = parseFixValue(state.field, text, state.expense);
+  if ("error" in parsed) {
+    await bot.sendMessage(chatId, `${parsed.error}\n\nTente de novo — ou envie /cancelar para sair sem mudar nada.`);
+    return;
+  }
+  await applyFixAndShow(chatId, state, parsed.patch);
+}
 
 bot.on("message", async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   // Comandos são tratados pelos handlers onText acima.
   if (msg.text?.startsWith("/")) return;
   try {
+    // Correção de um gasto salvo (v1.8.0): o texto responde ao campo
+    // em correção; foto/voz/documento pedem para concluir ou cancelar.
+    const fixState = getSavedState(msg.chat.id);
+    if (fixState?.kind === "fixing") {
+      if (msg.text) {
+        await handleFixValue(msg.chat.id, fixState, msg.text);
+        return;
+      }
+      if (msg.photo?.length || msg.voice || msg.document) {
+        await bot.sendMessage(msg.chat.id, "Você está corrigindo um lançamento — envie o novo valor (ou /cancelar para sair sem mudar nada).");
+        return;
+      }
+    }
     if (msg.document) {
       await handleDocumentInput(msg.chat.id, msg.document);
     } else if (msg.photo?.length) {
