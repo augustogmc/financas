@@ -1567,6 +1567,9 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await handleCallback(cfg, linked.auth, linked.jwt, query);
     } catch (err) {
       console.error("Erro no callback_query:", err instanceof Error ? err.message : err);
+      // v1.8.1: sem isso o botão falhava em silêncio — o usuário tocava
+      // e nada acontecia. O caminho de mensagens já avisa com "Ops...".
+      await sendMessage(cfg, chatId, "Ops, algo deu errado por aqui. Pode tentar de novo?").catch(() => undefined);
     }
     return;
   }

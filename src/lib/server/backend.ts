@@ -77,7 +77,7 @@ import { isSaveStateExpired, normalizeSaveState, type ExpenseSaveState } from ".
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.8.0";
+export const BACKEND_VERSION = "1.8.1";
 
 export class HttpError extends Error {
   status: number;
@@ -696,20 +696,34 @@ export async function saveExpenseState(
   chatId: number,
   state: ExpenseSaveState
 ): Promise<void> {
+  // v1.8.1: telegram_pending NÃO tem política de update (migração 0004,
+  // de propósito) — o upsert falhava com RLS na 2ª escrita da mesma
+  // linha ("new row violates row-level security policy"), o que quebrava
+  // o [Valor] (a correção nunca era armada) e o salvar do gasto
+  // seguinte (o estado do gasto novo nunca era gravado). Mesmo padrão
+  // dos rascunhos de importação: apaga e insere de novo — e o
+  // created_at novo marca o início da janela de 30 minutos.
+  const { error: delError } = await db
+    .from("telegram_pending")
+    .delete()
+    .eq("user_id", userId)
+    .eq("chat_id", chatId);
+  if (delError) throw new Error(delError.message);
   const { error } = await db
     .from("telegram_pending")
-    .upsert(
-      { user_id: userId, chat_id: chatId, expense: state },
-      { onConflict: "user_id,chat_id" }
-    );
+    .insert({ user_id: userId, chat_id: chatId, expense: state });
   if (error) throw new Error(error.message);
 }
 
 /**
  * Lê o estado SEM apagar (a correção lê várias vezes). null quando não
  * há estado, quando expirou ou quando o formato é do fluxo antigo —
- * nesses casos a linha é apagada para não ficar lixo. A expiração usa
- * o created_at da linha (autoritativo no servidor).
+ * nesses casos a linha é apagada para não ficar lixo. A expiração usa o
+ * createdAtMs DO ESTADO (a hora em que o gasto foi salvo), não o
+ * created_at da linha: a linha pode ser mais antiga que o estado e a
+ * janela de 30 minutos seria medida desde a criação dela, fazendo o
+ * desfazer do gasto mais recente alegar prazo expirado. O created_at da
+ * linha só vale como fallback quando o estado não traz o seu timestamp.
  */
 export async function getExpenseState(
   db: SupabaseClient,
@@ -724,8 +738,13 @@ export async function getExpenseState(
     .single();
   if (error || !data) return null;
   const row = data as { expense: unknown; created_at: string };
-  const createdAtMs = new Date(row.created_at).getTime();
-  const state = normalizeSaveState({ ...(row.expense as Record<string, unknown>), createdAtMs });
+  const raw = row.expense as Record<string, unknown>;
+  const jsonCreatedAtMs = raw.createdAtMs;
+  const createdAtMs =
+    typeof jsonCreatedAtMs === "number" && Number.isFinite(jsonCreatedAtMs)
+      ? jsonCreatedAtMs
+      : new Date(row.created_at).getTime();
+  const state = normalizeSaveState({ ...raw, createdAtMs });
   if (!state || isSaveStateExpired(state)) {
     await db.from("telegram_pending").delete().eq("user_id", userId).eq("chat_id", chatId);
     return null;
