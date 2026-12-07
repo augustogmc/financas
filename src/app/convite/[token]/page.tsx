@@ -31,6 +31,10 @@ export default function ConvitePage() {
   const [accepting, setAccepting] = useState(false);
   const [accepted, setAccepted] = useState(false);
   const [acceptedName, setAcceptedName] = useState("");
+  const [linkCode, setLinkCode] = useState("");
+  const [linkExpires, setLinkExpires] = useState("");
+  const [linkMsg, setLinkMsg] = useState("");
+  const [linkLoading, setLinkLoading] = useState(false);
 
   useEffect(() => {
     if (!token) { setError("Link de convite inválido."); setLoading(false); return; }
@@ -71,6 +75,29 @@ export default function ConvitePage() {
     }
   }
 
+  // Vincular o Telegram da pessoa convidada logo após aceitar, sem
+  // precisar procurar a aba Conta: gera o código e abre o bot com a
+  // mensagem /vincular já digitada.
+  async function generateLinkCode() {
+    setLinkMsg(""); setLinkCode(""); setLinkLoading(true);
+    const { data: session } = await supabase.auth.getSession();
+    const refreshToken = session.session?.refresh_token;
+    if (!refreshToken) { setLinkMsg("Sessão expirada. Entre de novo e tente outra vez."); setLinkLoading(false); return; }
+    const res = await fetch("/api/telegram/link-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.session?.access_token ?? ""}` },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) setLinkMsg(String(json.error ?? "Não consegui gerar o código."));
+    else {
+      setLinkCode(String(json.code ?? ""));
+      setLinkExpires(String(json.expires_at ?? ""));
+      setLinkMsg("Código gerado. Ele vale 10 minutos e só pode ser usado uma vez.");
+    }
+    setLinkLoading(false);
+  }
+
   return (
     <main>
       <h1>Convite para a casa</h1>
@@ -85,7 +112,39 @@ export default function ConvitePage() {
                 Agora você faz parte de “{acceptedName}”
                 {info.can_add ? " e pode adicionar lançamentos." : " e só pode consultar os dados."}
               </p>
-              <button onClick={() => router.push("/")}>Abrir o app</button>
+              <hr style={{ margin: "20px 0" }} />
+              <h2>Conectar o Telegram</h2>
+              <p className="muted">
+                Para lançar gastos pelo bot @Fianceirobot, vincule o seu
+                Telegram agora — é o mesmo passo que a aba Conta do app faz.
+              </p>
+              <button onClick={() => void generateLinkCode()} disabled={linkLoading}>
+                {linkLoading ? "Gerando…" : "Gerar código e abrir o Telegram"}
+              </button>
+              {linkMsg && <p>{linkMsg}</p>}
+              {linkCode && (
+                <>
+                  <p style={{ fontSize: 32, letterSpacing: 6, margin: "12px 0 4px" }}><strong>{linkCode}</strong></p>
+                  <p className="muted">
+                    Envie no bot: <code>/vincular {linkCode}</code>
+                    {linkExpires ? ` · válido até ${new Date(linkExpires).toLocaleTimeString("pt-BR")}` : ""}
+                  </p>
+                  <p>
+                    <a
+                      href={`https://t.me/Fianceirobot?text=${encodeURIComponent(`/vincular ${linkCode}`)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ display: "inline-block", marginTop: 8, padding: "10px 16px", borderRadius: 8, background: "#229ed9", color: "#fff", textDecoration: "none", fontWeight: 600 }}
+                    >
+                      Abrir no Telegram com a mensagem pronta
+                    </a>
+                  </p>
+                  <p className="muted">O Telegram abre o bot com <code>/vincular {linkCode}</code> já digitado — é só tocar em enviar.</p>
+                </>
+              )}
+              <p style={{ marginTop: 16 }}>
+                <button onClick={() => router.push("/")}>Abrir o app</button>
+              </p>
             </>
           ) : (
             <>
