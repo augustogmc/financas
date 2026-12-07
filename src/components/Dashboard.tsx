@@ -568,6 +568,17 @@ export default function Dashboard({ email }: { email: string }) {
                 Envie no bot: <code>/vincular {linkCode}</code>
                 {linkExpires ? ` · válido até ${new Date(linkExpires).toLocaleTimeString("pt-BR")}` : ""}
               </p>
+              <p>
+                <a
+                  href={`https://t.me/Fianceirobot?text=${encodeURIComponent(`/vincular ${linkCode}`)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ display: "inline-block", marginTop: 8, padding: "10px 16px", borderRadius: 8, background: "#229ed9", color: "#fff", textDecoration: "none", fontWeight: 600 }}
+                >
+                  Abrir no Telegram com a mensagem pronta
+                </a>
+              </p>
+              <p className="muted">O Telegram abre o bot com <code>/vincular {linkCode}</code> já digitado — é só tocar em enviar.</p>
             </>
           )}
         </div>
