@@ -77,7 +77,7 @@ import { isSaveStateExpired, normalizeSaveState, type ExpenseSaveState } from ".
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.8.1";
+export const BACKEND_VERSION = "1.8.2";
 
 export class HttpError extends Error {
   status: number;

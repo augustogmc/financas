@@ -72,6 +72,9 @@ test("pergunta de gasto do mês (caso do teste real: 'quanto gastei esse mês?')
   assert.deepEqual(detectQuery("Quando já gastei esse mês?"), { kind: "month_spent" });
   assert.deepEqual(detectQuery("quanto eu gastei?"), { kind: "month_spent" });
   assert.deepEqual(detectQuery("meus gastos esse mês"), { kind: "month_spent" });
+  // v1.8.2: gíria "torrei" também é consulta, não gasto ("Quanto torrei esse mês?")
+  assert.deepEqual(detectQuery("quanto torrei esse mês?"), { kind: "month_spent" });
+  assert.deepEqual(detectQuery("quanto torrei com mercado esse mês?"), { kind: "category_spent", category: "Mercado" });
 });
 
 test("pergunta de receita do mês", () => {

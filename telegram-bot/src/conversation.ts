@@ -113,7 +113,7 @@ export function detectQuery(text: string): MonthQuery | null {
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
-  const mentionsSpent = /(gastei|gasto|gastos)/.test(n);
+  const mentionsSpent = /(gastei|gasto|gastos|torrei)/.test(n);
   const mentionsMonth = /mes/.test(n);
   const mentionsAmount = /(quanto|total)/.test(n);
 
