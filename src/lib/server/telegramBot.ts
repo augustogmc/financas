@@ -72,6 +72,18 @@
  *   botões para definir o que falta (callbacks "imp_fix:*"). Só
  *   importa quando não faltar nada; o rascunho é atualizado por
  *   delete+reinsert (a tabela não tem política de update).
+ * - MAIS HUMANO (v1.7, telegram-bot/src/conversation.ts — puro e
+ *   determinístico, SEM chamada de IA): saudações ("oi", "bom dia")
+ *   e agradecimentos recebem resposta de verdade; perguntas sobre o
+ *   mês ("quanto gastei esse mês?", "qual meu saldo?", "quanto
+ *   gastei com mercado esse mês?") são respondidas com os dados
+ *   reais da casa via getMonthData (leitura com o JWT do usuário;
+ *   viewer pode consultar); e o fallback antigo ("Não consegui
+ *   extrair o valor...") sumiu — quando o texto não é gasto,
+ *   extrato, saudação, pergunta, comando ou onboarding, o bot
+ *   pergunta o que a pessoa queria. As mensagens principais
+ *   (confirmação, cancelamento, erros de foto/voz) ficaram mais
+ *   curtas e conversacionais, sem mudar o sentido nem os botões.
  * - Retry (v1.6.1): erro transitório do Gemini (503, overloaded,
  *   UNAVAILABLE, 429) ganha UMA tentativa extra no gasto único e no
  *   extrato; 400 e erros de parse não são retentados. Cada tentativa
@@ -132,6 +144,16 @@ import {
   type InlineButton,
 } from "../../../telegram-bot/src/importFix.js";
 import {
+  detectQuery,
+  detectSmallTalk,
+  formatQueryAnswer,
+  humanFallbackText,
+  missingValueText,
+  smallTalkText,
+  type MonthQuery,
+  type MonthTotals,
+} from "../../../telegram-bot/src/conversation.js";
+import {
   VIEWER_MSG,
   alreadyConfiguredText,
   applyOnboardingCallback,
@@ -150,11 +172,13 @@ import {
   authenticate,
   consumeTelegramLinkCode,
   countAiUsageToday,
+  currentMonth,
   deleteImportDraft,
   deleteOnboardingState,
   fetchTelegramLinkByChat,
   getImportDraft,
   getKnownIdentifiers,
+  getMonthData,
   getOnboardingContext,
   getOnboardingState,
   importTransactions,
@@ -498,13 +522,13 @@ async function handleExpenseInput(
       await logAiUsageFor(cfg, jwt, cfg.geminiModel, t.tokensIn, t.tokensOut);
       const transcript = (t.text ?? "").trim();
       if (!transcript || transcript === "[sem fala]") {
-        await sendMessage(cfg, chatId, "Não consegui ouvir nada nesse áudio. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        await sendMessage(cfg, chatId, "Não consegui ouvir nada nesse áudio. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
         return;
       }
       maskedText = anonymizeText(transcript, identifiers);
     } catch (err) {
       console.error("Transcrição falhou:", err instanceof Error ? err.message : err);
-      await sendMessage(cfg, chatId, "Não consegui transcrever o áudio. Envie o gasto como texto.");
+      await sendMessage(cfg, chatId, "Não consegui ouvir esse áudio. Pode mandar o gasto como texto?");
       return;
     } finally {
       audio = null; // buffer descartado: nunca é gravado nem reutilizado.
@@ -517,7 +541,7 @@ async function handleExpenseInput(
       const ocrText = await ocrImage(image);
       const combined = [ocrText, parts.text ?? ""].filter(Boolean).join("\n");
       if (!combined.trim()) {
-        await sendMessage(cfg, chatId, "Não consegui ler nada nessa foto. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        await sendMessage(cfg, chatId, "Não consegui ler nada nessa foto. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
         return;
       }
       maskedText = anonymizeText(combined, identifiers);
@@ -526,12 +550,12 @@ async function handleExpenseInput(
         await sendMessage(
           cfg,
           chatId,
-          "Não consegui ler essa foto aqui no servidor. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”."
+          "Não consegui ler essa foto por aqui. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”."
         );
         return;
       }
       console.error("OCR falhou:", err instanceof Error ? err.message : err);
-      await sendMessage(cfg, chatId, "Não consegui ler essa foto. Envie o gasto como texto.");
+      await sendMessage(cfg, chatId, "Não consegui ler essa foto. Pode mandar o gasto como texto?");
       return;
     } finally {
       image = null; // buffer descartado: nunca é gravado nem reutilizado.
@@ -540,7 +564,7 @@ async function handleExpenseInput(
     maskedText = anonymizeText(parts.text, identifiers);
   }
   if (!maskedText.trim()) {
-    await sendMessage(cfg, chatId, "Não entendi — envie o gasto como texto, por exemplo: “gastei 45 no mercado”.");
+    await sendMessage(cfg, chatId, "Não entendi — pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
     return;
   }
 
@@ -563,7 +587,7 @@ async function handleExpenseInput(
     tokensOut = r.tokensOut;
   } catch (err) {
     console.error("Gemini falhou:", err instanceof Error ? err.message : err);
-    await sendMessage(cfg, chatId, "A IA falhou ao ler isso. Tente novamente.");
+    await sendMessage(cfg, chatId, "Não consegui ler isso agora. Pode tentar de novo?");
     return;
   }
 
@@ -572,14 +596,17 @@ async function handleExpenseInput(
 
   const parsed = parseExpenseJson(rawText);
   if ("error" in parsed) {
-    await sendMessage(cfg, chatId, parsed.error);
+    // v1.7: a frase pronta antiga ("Não consegui extrair o valor...")
+    // não é mais enviada. Sem valor, pergunta o valor; sem entender
+    // nada, pergunta o que a pessoa queria — em vez de repetir o erro.
+    await sendMessage(cfg, chatId, parsed.code === "no_value" ? missingValueText() : humanFallbackText());
     return;
   }
 
   // A confirmação vive no Supabase (telegram_pending): o webhook não tem
   // memória entre invocações e o Confirmar pode cair noutra instância.
   await savePendingExpense(auth.db, auth.userId, chatId, parsed.expense);
-  await sendMessage(cfg, chatId, `Entendi isso — confirma?\n\n${formatExpense(parsed.expense)}`, [
+  await sendMessage(cfg, chatId, `É isso? Confirma pra mim:\n\n${formatExpense(parsed.expense)}`, [
     [
       { text: "✅ Confirmar", callback_data: "confirm" },
       { text: "❌ Cancelar", callback_data: "cancel" },
@@ -606,7 +633,7 @@ async function handleStatementLines(
 
   const maskedText = anonymizeText(lines.join("\n"), identifiers);
   if (!maskedText.trim()) {
-    await sendMessage(cfg, chatId, "Não encontrei texto nesse extrato. Envie outro extrato ou lance os gastos um a um como texto.");
+    await sendMessage(cfg, chatId, "Não encontrei texto nesse extrato. Pode mandar outro extrato ou lançar os gastos um a um como texto.");
     return;
   }
   let rawText = "";
@@ -617,7 +644,7 @@ async function handleStatementLines(
     await logAiUsageFor(cfg, jwt, cfg.geminiModel, r.tokensIn, r.tokensOut);
   } catch (err) {
     console.error("Gemini falhou no extrato:", err instanceof Error ? err.message : err);
-    await sendMessage(cfg, chatId, "A IA falhou ao ler esse extrato. Tente novamente.");
+    await sendMessage(cfg, chatId, "Não consegui ler esse extrato agora. Pode tentar de novo?");
     return;
   }
 
@@ -747,7 +774,7 @@ async function handleDocumentInput(
     lines = await extractDocumentLines(kind, buffer);
   } catch (err) {
     console.error("Falha ao ler o documento:", err instanceof Error ? err.message : err);
-    await sendMessage(cfg, chatId, "Não consegui ler esse arquivo. Confira se é um PDF, CSV, OFX ou TXT válido e tente de novo.");
+    await sendMessage(cfg, chatId, "Não consegui ler esse arquivo — confere se é um PDF, CSV, OFX ou TXT válido e tenta de novo?");
     return;
   } finally {
     buffer = null; // bytes do documento descartados: nunca persistidos.
@@ -799,6 +826,22 @@ async function handleUsageCommand(cfg: BotConfig, auth: Authed, chatId: number):
     chatId,
     `Uso de IA em ${month}:\n${usage.calls} leituras\n${usage.tokens_in} tokens de entrada, ${usage.tokens_out} de saída\nCusto estimado: US$ ${Number(usage.cost_usd).toFixed(4)} (teto: US$ ${cfg.aiMonthlyCapUsd.toFixed(2)})`
   );
+}
+
+// --- Pergunta de consulta sobre o mês (v1.7) ---------------------------------
+// Determinístico, sem IA: responde com os totais reais da casa no mês
+// atual (getMonthData, leitura com o JWT do usuário e RLS — sem
+// auditoria, como o /uso). Viewer pode consultar; nada é escrito.
+async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, query: MonthQuery): Promise<void> {
+  const month = currentMonth();
+  try {
+    const { result } = await getMonthData(auth, { month }, {});
+    const totals = result as MonthTotals;
+    await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+  } catch (err) {
+    console.error("Consulta ao mês falhou:", err instanceof Error ? err.message : err);
+    await sendMessage(cfg, chatId, "Não consegui consultar seus lançamentos agora. Pode tentar de novo em instantes?");
+  }
 }
 
 // --- Onboarding (v1.5) ------------------------------------------------------
@@ -1052,7 +1095,7 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
   // Importação de extrato (v1.6): confirmação do lote com dedupe.
   if (query.data === "import_cancel") {
     await deleteImportDraft(auth.db, auth.userId, chatId);
-    await sendMessage(cfg, chatId, "Importação cancelada, nada foi salvo.");
+    await sendMessage(cfg, chatId, "Beleza, cancelei a importação — nada foi salvo.");
     return;
   }
   if (query.data === "import_confirm") {
@@ -1060,7 +1103,7 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     // protege também botões [Importar tudo] de resumos antigos.
     const peek = await getImportDraft(auth.db, auth.userId, chatId);
     if (!peek) {
-      await sendMessage(cfg, chatId, "Nada para importar — envie o extrato novamente (a confirmação expira em 30 minutos).");
+      await sendMessage(cfg, chatId, "Nada para importar — pode mandar o extrato de novo? (A confirmação expira em 30 minutos.)");
       return;
     }
     const missing = missingFixes(peek.transactions);
@@ -1083,7 +1126,7 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     }
     const draft = await takeImportDraft(auth.db, auth.userId, chatId);
     if (!draft) {
-      await sendMessage(cfg, chatId, "Nada para importar — envie o extrato novamente (a confirmação expira em 30 minutos).");
+      await sendMessage(cfg, chatId, "Nada para importar — pode mandar o extrato de novo? (A confirmação expira em 30 minutos.)");
       return;
     }
     const result = await runAudited(
@@ -1111,13 +1154,13 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
   if (query.data === "cancel") {
     // Consome o rascunho pendente, se houver, e confirma o cancelamento.
     await takePendingExpense(auth.db, auth.userId, chatId);
-    await sendMessage(cfg, chatId, "Cancelado, nada foi salvo.");
+    await sendMessage(cfg, chatId, "Beleza, cancelei — nada foi salvo.");
     return;
   }
   if (query.data !== "confirm") return;
   const expense: ParsedExpense | null = await takePendingExpense(auth.db, auth.userId, chatId);
   if (!expense) {
-    await sendMessage(cfg, chatId, "Nada para confirmar — envie o gasto novamente (a confirmação expira em 30 minutos).");
+    await sendMessage(cfg, chatId, "Nada para confirmar — pode mandar o gasto de novo? (A confirmação expira em 30 minutos.)");
     return;
   }
   if (auth.household.role !== "owner" && !auth.household.can_add) {
@@ -1187,7 +1230,7 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
     cfg,
     chatId,
     "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”.\n" +
-      "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
+      "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas sobre o mês, como “quanto gastei esse mês?”.\n\n" +
       "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
   );
   // Oferece o onboarding (v1.5) na primeira vez que vincula — só para
@@ -1270,7 +1313,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         cfg,
         chatId,
         "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
-          "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
+          "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
           "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
       );
       return;
@@ -1279,7 +1322,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -1330,6 +1373,19 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       const audio = await downloadTelegramFile(cfg, msg.voice.file_id);
       await handleExpenseInput(cfg, auth, jwt, chatId, { audio });
     } else if (msg.text) {
+      // Papo (v1.7): saudação/agradecimento responde sem gastar IA.
+      const smallTalk = detectSmallTalk(msg.text);
+      if (smallTalk) {
+        await sendMessage(cfg, chatId, smallTalkText(smallTalk));
+        return;
+      }
+      // Pergunta de consulta (v1.7): dados reais do mês, sem IA.
+      // Viewer pode consultar — só a escrita exige can_add.
+      const query = detectQuery(msg.text);
+      if (query) {
+        await handleMonthQuery(cfg, auth, chatId, query);
+        return;
+      }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor
       // vão para a importação; o resto é gasto único.
       if (classifyTextMessage(msg.text) === "statement") {
@@ -1340,6 +1396,6 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     }
   } catch (err) {
     console.error("Erro ao processar update:", err instanceof Error ? err.message : err);
-    await sendMessage(cfg, chatId, "Algo deu errado. Tente novamente.").catch(() => undefined);
+    await sendMessage(cfg, chatId, "Ops, algo deu errado por aqui. Pode tentar de novo?").catch(() => undefined);
   }
 }

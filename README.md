@@ -286,7 +286,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.6.3","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.7.0","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -404,7 +404,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3, bot mais humano na v1.7)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -513,6 +513,7 @@ Nada do que identifica o usuário vai para a IA. O fluxo é:
   não faltar nada (o import_confirm verifica de novo, o que protege
   botões de resumos antigos). Extrato sem nenhum lançamento válido
   vira pergunta ("era um extrato mesmo?") em vez de erro seco.
+- **Bot mais humano (v1.7):** saudações ("oi", "bom dia", "tudo bem?") e agradecimentos recebem resposta de verdade, e perguntas sobre o mês são respondidas com os dados reais da casa — "quanto gastei esse mês?" (total + 3 maiores categorias), "quanto ganhei esse mês?", "qual meu saldo?" (com a ressalva de que é o saldo do mês, não o da conta) e "quanto gastei com mercado esse mês?" (qualquer categoria do app). Tudo determinístico, sem chamada de IA (não gasta cota) e sem enviar nada para fora (`telegram-bot/src/conversation.ts`); viewer pode consultar. Quando o texto não é gasto, extrato, saudação, pergunta, comando ou onboarding, o bot pergunta o que a pessoa queria em vez da frase pronta antiga ("Não consegui extrair o valor..."), que não é mais enviada; sem valor, pergunta o valor ("Faltou o valor — quanto foi esse gasto?"). Mensagens principais (confirmação, cancelamento, erros de foto/voz) ficaram mais curtas e conversacionais, sem mudar o sentido nem os botões. O /start e o /ajuda passam a mencionar as perguntas.
 
 **Nada é armazenado além da informação extraída:** nenhum byte de
 imagem, áudio ou documento é persistido — nada em Supabase Storage,

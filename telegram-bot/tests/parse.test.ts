@@ -37,10 +37,11 @@ test("categoria de receita fora da lista vira Outros", () => {
   assert.equal(r.expense.category, "Outros");
 });
 
-test("sem valor, pede para reenviar", () => {
+test("sem valor, erro com código no_value (o bot pergunta o valor)", () => {
   const r = parseExpenseJson({ type: "despesa", description: "Mercado", amount: 0, category: "Mercado", date: "2026-12-05" });
   assert.ok("error" in r);
   assert.match(r.error, /valor/);
+  assert.equal(r.code, "no_value");
 });
 
 test("data ausente vira hoje", () => {

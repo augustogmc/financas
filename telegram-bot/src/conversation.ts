@@ -1,0 +1,206 @@
+// Conversa do bot (v1.7): saudações, agradecimentos, perguntas de
+// consulta sobre o mês e fallback — tudo DETERMINÍSTICO, sem chamada
+// de IA (não gasta cota) e sem enviar nada do usuário para fora.
+// Funções puras e testáveis (tests/conversation.test.ts) — não
+// dependem de Telegram, Gemini ou rede.
+//
+// Ordem no dispatch (webhook e bot legado): saudação/agradecimento
+// -> pergunta de consulta -> extrato -> gasto único. Durante o
+// onboarding o texto continua respondendo à pergunta atual (a
+// checagem de onboarding vem antes, no dispatch).
+import { DEFAULT_CATEGORIES } from "./categories.js";
+import { formatBRL } from "./parse.js";
+
+/** Minúsculas, sem acento, sem pontuação, espaços colapsados. */
+export function normalizeText(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// --- Saudação / agradecimento -----------------------------------------------
+
+export type SmallTalk = "greeting" | "thanks";
+
+const GREETING_STARTERS = [
+  "oi",
+  "ola",
+  "bom dia",
+  "boa tarde",
+  "boa noite",
+  "e ai",
+  "eae",
+  "opa",
+  "hey",
+  "hello",
+  "tudo bem",
+  "tudo bom",
+  "como vai",
+  "como voce esta",
+  "como vc esta",
+];
+
+const THANKS_WORDS = ["obrigado", "obrigada", "valeu", "brigado", "brigada", "agradecido", "agradecida"];
+
+// Palavras que indicam que a mensagem NÃO é só papo: lançamento,
+// consulta ou pergunta sobre valores — o papo não pode roubar essas.
+const NOT_SMALL_TALK_RE = /(gastei|paguei|recebi|comprei|gasto|receita|despesa|extrato|importar|saldo|quanto|sobrou|tenho|ganhei)/;
+
+/**
+ * Detecta "oi", "bom dia", "tudo bem?", "obrigado" e variações curtas.
+ * Só vale para mensagem curta, sem dígitos e sem verbo de lançamento
+ * ou pergunta sobre valores — "oi, gastei 45" é gasto, não saudação.
+ */
+export function detectSmallTalk(text: string): SmallTalk | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 80) return null;
+  const words = n.split(" ");
+  if (words.length > 6) return null;
+  if (/\d/.test(n) || NOT_SMALL_TALK_RE.test(n)) return null;
+  if (THANKS_WORDS.some((w) => words.includes(w))) return "thanks";
+  if (GREETING_STARTERS.some((s) => n === s || n.startsWith(`${s} `))) return "greeting";
+  return null;
+}
+
+/** Hora atual em Brasília (0-23), para a saudação do período do dia. */
+export function currentHourBrasilia(date = new Date()): number {
+  return Number(
+    new Intl.DateTimeFormat("pt-BR", {
+      timeZone: "America/Sao_Paulo",
+      hour: "numeric",
+      hour12: false,
+    }).format(date)
+  );
+}
+
+export function greetingText(hour?: number): string {
+  const h = hour ?? currentHourBrasilia();
+  const period = h >= 5 && h < 12 ? "Bom dia!" : h >= 12 && h < 18 ? "Boa tarde!" : "Boa noite!";
+  return `${period} Posso registrar um gasto, importar um extrato ou te dizer quanto você gastou no mês. O que você precisa?`;
+}
+
+export function thanksText(): string {
+  return "Por nada! Se precisar de mais alguma coisa, é só falar.";
+}
+
+export function smallTalkText(kind: SmallTalk, hour?: number): string {
+  return kind === "thanks" ? thanksText() : greetingText(hour);
+}
+
+// --- Perguntas de consulta sobre o mês --------------------------------------
+
+export type MonthQuery =
+  | { kind: "month_spent" }
+  | { kind: "month_income" }
+  | { kind: "month_balance" }
+  | { kind: "category_spent"; category: string };
+
+const CATEGORIES_NORM = DEFAULT_CATEGORIES.map((name) => ({ name, norm: normalizeText(name) }));
+
+/**
+ * Detecta perguntas sobre o mês atual. Só vale para mensagem curta e
+ * SEM dígitos — com valor ("gastei 45 no mercado") é lançamento, não
+ * pergunta. Exemplos que casam: "quanto gastei esse mês?",
+ * "quando já gastei esse mês?", "quanto ganhei esse mês?",
+ * "qual meu saldo?", "quanto gastei com mercado esse mês?".
+ * Devolve null para qualquer outra coisa (o fluxo segue normal).
+ */
+export function detectQuery(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120 || /\d/.test(n)) return null;
+
+  const mentionsSpent = /(gastei|gasto|gastos)/.test(n);
+  const mentionsMonth = /mes/.test(n);
+  const mentionsAmount = /(quanto|total)/.test(n);
+
+  // Categoria primeiro (mais específica): precisa de um verbo de
+  // gasto + a categoria + "quanto", "total" ou "mês".
+  if (mentionsSpent && (mentionsAmount || mentionsMonth)) {
+    for (const { name, norm } of CATEGORIES_NORM) {
+      if (new RegExp(`\\b${norm}\\b`).test(n)) return { kind: "category_spent", category: name };
+    }
+  }
+  if (mentionsSpent && (mentionsMonth || mentionsAmount)) return { kind: "month_spent" };
+  if (/meus gastos|minhas despesas/.test(n)) return { kind: "month_spent" };
+  if (/total.*(gasto|despesa)/.test(n)) return { kind: "month_spent" };
+  if (/(ganhei|recebi|entrou|receita)/.test(n) && mentionsMonth) return { kind: "month_income" };
+  if (/minhas receitas/.test(n)) return { kind: "month_income" };
+  if (/saldo/.test(n)) return { kind: "month_balance" };
+  if (/(quanto tenho|quanto sobrou|sobrou)/.test(n)) return { kind: "month_balance" };
+  return null;
+}
+
+export interface MonthTotals {
+  totalReceitas: number;
+  totalDespesas: number;
+  byCategory: { category: string; total: number }[];
+}
+
+const MONTH_NAMES = [
+  "janeiro",
+  "fevereiro",
+  "março",
+  "abril",
+  "maio",
+  "junho",
+  "julho",
+  "agosto",
+  "setembro",
+  "outubro",
+  "novembro",
+  "dezembro",
+];
+
+/** "2026-12" -> "dezembro" (devolve o original se o formato for outro). */
+export function monthNamePt(month: string): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!m) return month;
+  return MONTH_NAMES[Number(m[2]) - 1] ?? month;
+}
+
+/** Resposta da pergunta, com os totais reais do mês da casa. */
+export function formatQueryAnswer(query: MonthQuery, month: string, totals: MonthTotals): string {
+  const name = monthNamePt(month);
+  switch (query.kind) {
+    case "month_spent": {
+      if (totals.totalDespesas <= 0) return `Ainda não registrei nenhum gasto em ${name}.`;
+      const top = [...totals.byCategory].sort((a, b) => b.total - a.total).slice(0, 3);
+      const lines = top.map((c) => `${c.category} — ${formatBRL(c.total)}`).join("; ");
+      return `Em ${name} você gastou ${formatBRL(totals.totalDespesas)}.${top.length ? `\nMaiores gastos: ${lines}.` : ""}`;
+    }
+    case "month_income": {
+      if (totals.totalReceitas <= 0) return `Ainda não registrei nenhuma receita em ${name}.`;
+      return `Em ${name} entraram ${formatBRL(totals.totalReceitas)}.`;
+    }
+    case "month_balance": {
+      if (totals.totalReceitas <= 0 && totals.totalDespesas <= 0) {
+        return `Ainda não registrei nenhum lançamento em ${name}.`;
+      }
+      const diff = totals.totalReceitas - totals.totalDespesas;
+      const head = `Em ${name} entraram ${formatBRL(totals.totalReceitas)} e saíram ${formatBRL(totals.totalDespesas)}.`;
+      const tail = diff >= 0 ? `Sobraram ${formatBRL(diff)}.` : `Você gastou ${formatBRL(-diff)} a mais do que ganhou.`;
+      return `${head}\n${tail}\n(Este é o saldo do mês, não o saldo da sua conta.)`;
+    }
+    case "category_spent": {
+      const total = totals.byCategory.find((c) => c.category === query.category)?.total ?? 0;
+      if (total <= 0) return `Você ainda não gastou nada com ${query.category} em ${name}.`;
+      return `Em ${name} você gastou ${formatBRL(total)} com ${query.category}.`;
+    }
+  }
+}
+
+// --- Fallbacks ---------------------------------------------------------------
+
+/** Quando o texto não é gasto, extrato, saudação, pergunta, comando ou onboarding. */
+export function humanFallbackText(): string {
+  return "Não entendi direito — você queria lançar um gasto ou consultar alguma coisa? Por exemplo: “gastei 45 no mercado” ou “quanto gastei esse mês?”";
+}
+
+/** Quando a pessoa tentou lançar um gasto mas faltou o valor. */
+export function missingValueText(): string {
+  return "Faltou o valor — quanto foi esse gasto?";
+}

@@ -47,26 +47,32 @@ function validDate(value: unknown): string | null {
  * Categoria fora das listas do app vira "Outros"; data ausente/inválida
  * vira hoje. Devolve erro legível quando não dá para extrair o valor.
  */
-export function parseExpenseJson(input: unknown): { expense: ParsedExpense } | { error: string } {
+export type ParseExpenseError = { error: string; code: "no_value" | "invalid" };
+
+export function parseExpenseJson(input: unknown): { expense: ParsedExpense } | ParseExpenseError {
   let obj: unknown = input;
   if (typeof input === "string") {
     const match = input.match(/\{[\s\S]*\}/);
-    if (!match) return { error: "Não encontrei um gasto nessa mensagem." };
+    if (!match) return { error: "Não encontrei um gasto nessa mensagem.", code: "invalid" };
     try {
       obj = JSON.parse(match[0]);
     } catch {
-      return { error: "Não consegui ler a resposta da IA." };
+      return { error: "Não consegui ler a resposta da IA.", code: "invalid" };
     }
   }
-  if (!obj || typeof obj !== "object") return { error: "Resposta da IA inválida." };
+  if (!obj || typeof obj !== "object") return { error: "Resposta da IA inválida.", code: "invalid" };
   const o = obj as Record<string, unknown>;
 
   const type = o.type === "receita" ? "receita" : o.type === "despesa" ? "despesa" : null;
-  if (!type) return { error: "Não consegui identificar se é receita ou despesa." };
+  if (!type) return { error: "Não consegui identificar se é receita ou despesa.", code: "invalid" };
 
   const amount = asNumber(o.amount);
   if (amount === null || amount <= 0) {
-    return { error: "Não consegui extrair o valor. Envie novamente informando o valor, por exemplo: “gastei 45 no mercado”." };
+    // v1.7: a mensagem antiga ("Não consegui extrair o valor...") não
+    // é mais enviada ao usuário — o handler responde com
+    // missingValueText() ou humanFallbackText(). O texto aqui é só
+    // diagnóstico interno.
+    return { error: "Sem valor — não consegui identificar o valor do gasto.", code: "no_value" };
   }
 
   const description = typeof o.description === "string" && o.description.trim()

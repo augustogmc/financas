@@ -40,6 +40,16 @@ import TelegramBot from "node-telegram-bot-api";
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 import { anonymizeText, buildExpenseContents } from "./anonymize.js";
+import {
+  detectQuery,
+  detectSmallTalk,
+  formatQueryAnswer,
+  humanFallbackText,
+  missingValueText,
+  smallTalkText,
+  type MonthQuery,
+  type MonthTotals,
+} from "./conversation.js";
 import { withGeminiRetry } from "./geminiRetry.js";
 import { decryptRefreshToken } from "./linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "./ocr.js";
@@ -148,6 +158,35 @@ async function backendGetAiUsage(jwt: string, month: string) {
   });
   if (!res.ok) throw new Error(`GET /api/ai-usage falhou (${res.status}).`);
   return (await res.json()) as { month: string; calls: number; tokens_in: number; tokens_out: number; cost_usd: number; cap_usd: number };
+}
+
+/** Totais do mês (v1.7): POST /api/month-data devolve o `result` do getMonthData. */
+async function backendMonthData(jwt: string, month: string): Promise<MonthTotals> {
+  const res = await fetch(`${BACKEND_URL}/api/month-data`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ month }),
+  });
+  if (!res.ok) throw new Error(`POST /api/month-data falhou (${res.status}).`);
+  const body = (await res.json()) as MonthTotals;
+  return {
+    totalReceitas: Number(body.totalReceitas ?? 0),
+    totalDespesas: Number(body.totalDespesas ?? 0),
+    byCategory: Array.isArray(body.byCategory) ? body.byCategory : [],
+  };
+}
+
+/** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
+async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
+  const month = todayBrasilia().slice(0, 7);
+  try {
+    const jwt = await getJwt();
+    const totals = await backendMonthData(jwt, month);
+    await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
+  } catch (err) {
+    console.error("Consulta ao mês falhou:", err instanceof Error ? err.message : err);
+    await bot.sendMessage(chatId, "Não consegui consultar seus lançamentos agora. Pode tentar de novo em instantes?");
+  }
 }
 
 async function backendLogAiUsage(jwt: string, model: string, tokensIn: number, tokensOut: number): Promise<void> {
@@ -299,13 +338,13 @@ async function handleExpenseInput(
       );
       const transcript = (response.text ?? "").trim();
       if (!transcript || transcript === "[sem fala]") {
-        await bot.sendMessage(chatId, "Não consegui ouvir nada nesse áudio. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        await bot.sendMessage(chatId, "Não consegui ouvir nada nesse áudio. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
         return;
       }
       maskedText = anonymizeText(transcript, identifiers);
     } catch (err) {
       console.error("Transcrição falhou:", err instanceof Error ? err.message : err);
-      await bot.sendMessage(chatId, "Não consegui transcrever o áudio. Envie o gasto como texto.");
+      await bot.sendMessage(chatId, "Não consegui ouvir esse áudio. Pode mandar o gasto como texto?");
       return;
     } finally {
       audio = null;
@@ -316,7 +355,7 @@ async function handleExpenseInput(
       const ocrText = await ocrImage(image);
       const combined = [ocrText, parts.text ?? ""].filter(Boolean).join("\n");
       if (!combined.trim()) {
-        await bot.sendMessage(chatId, "Não consegui ler nada nessa foto. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        await bot.sendMessage(chatId, "Não consegui ler nada nessa foto. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
         return;
       }
       maskedText = anonymizeText(combined, identifiers);
@@ -324,12 +363,12 @@ async function handleExpenseInput(
       if (err instanceof OcrUnavailable) {
         await bot.sendMessage(
           chatId,
-          "Não consegui ler essa foto aqui no servidor. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”."
+          "Não consegui ler essa foto por aqui. Pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”."
         );
         return;
       }
       console.error("OCR falhou:", err instanceof Error ? err.message : err);
-      await bot.sendMessage(chatId, "Não consegui ler essa foto. Envie o gasto como texto.");
+      await bot.sendMessage(chatId, "Não consegui ler essa foto. Pode mandar o gasto como texto?");
       return;
     } finally {
       image = null;
@@ -338,7 +377,7 @@ async function handleExpenseInput(
     maskedText = anonymizeText(parts.text, identifiers);
   }
   if (!maskedText.trim()) {
-    await bot.sendMessage(chatId, "Não entendi — envie o gasto como texto, por exemplo: “gastei 45 no mercado”.");
+    await bot.sendMessage(chatId, "Não entendi — pode me mandar o gasto como texto? Por exemplo: “gastei 45 no mercado”.");
     return;
   }
 
@@ -366,7 +405,7 @@ async function handleExpenseInput(
     tokensOut = response.usageMetadata?.candidatesTokenCount ?? 0;
   } catch (err) {
     console.error("Gemini falhou:", err instanceof Error ? err.message : err);
-    await bot.sendMessage(chatId, "A IA falhou ao ler isso. Tente novamente.");
+    await bot.sendMessage(chatId, "Não consegui ler isso agora. Pode tentar de novo?");
     return;
   }
 
@@ -375,12 +414,15 @@ async function handleExpenseInput(
 
   const parsed = parseExpenseJson(rawText);
   if ("error" in parsed) {
-    await bot.sendMessage(chatId, parsed.error);
+    // v1.7: a frase pronta antiga ("Não consegui extrair o valor...")
+    // não é mais enviada. Sem valor, pergunta o valor; sem entender
+    // nada, pergunta o que a pessoa queria — em vez de repetir o erro.
+    await bot.sendMessage(chatId, parsed.code === "no_value" ? missingValueText() : humanFallbackText());
     return;
   }
 
   pending.set(chatId, parsed.expense);
-  await bot.sendMessage(chatId, `Entendi isso — confirma?\n\n${formatExpense(parsed.expense)}`, {
+  await bot.sendMessage(chatId, `É isso? Confirma pra mim:\n\n${formatExpense(parsed.expense)}`, {
     reply_markup: {
       inline_keyboard: [
         [
@@ -483,7 +525,7 @@ async function handleStatementLines(chatId: number, jwt: string, lines: string[]
     );
   } catch (err) {
     console.error("Gemini falhou no extrato:", err instanceof Error ? err.message : err);
-    await bot.sendMessage(chatId, "A IA falhou ao ler esse extrato. Tente novamente.");
+    await bot.sendMessage(chatId, "Não consegui ler esse extrato agora. Pode tentar de novo?");
     return;
   }
 
@@ -563,7 +605,7 @@ async function handleDocumentInput(
     lines = await extractDocumentLines(kind, buffer);
   } catch (err) {
     console.error("Falha ao ler o documento:", err instanceof Error ? err.message : err);
-    await bot.sendMessage(chatId, "Não consegui ler esse arquivo. Confira se é um PDF, CSV, OFX ou TXT válido e tente de novo.");
+    await bot.sendMessage(chatId, "Não consegui ler esse arquivo — confere se é um PDF, CSV, OFX ou TXT válido e tenta de novo?");
     return;
   } finally {
     buffer = null; // bytes do documento descartados: nunca persistidos.
@@ -627,7 +669,7 @@ bot.onText(/\/start/, async (msg) => {
   await bot.sendMessage(
     msg.chat.id,
     "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
-      "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
+      "Eu mostro o que entendi e só salvo depois que você confirmar. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
       "Comandos: /uso — seu uso de IA no mês."
   );
 });
@@ -636,7 +678,7 @@ bot.onText(/\/ajuda/, async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   await bot.sendMessage(
     msg.chat.id,
-    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
+    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
   );
 });
 
@@ -743,7 +785,7 @@ bot.on("callback_query", async (query) => {
     // protege também botões [Importar tudo] de resumos antigos.
     const peek = pendingImports.get(chatId);
     if (!peek) {
-      await bot.sendMessage(chatId, "Nada para importar — envie o extrato novamente.");
+      await bot.sendMessage(chatId, "Nada para importar — pode mandar o extrato de novo?");
       return;
     }
     if (missingFixes(peek.transactions).length > 0) {
@@ -768,12 +810,12 @@ bot.on("callback_query", async (query) => {
   }
   const expense = pending.get(chatId);
   if (!expense) {
-    await bot.sendMessage(chatId, "Nada para confirmar — envie o gasto novamente.");
+    await bot.sendMessage(chatId, "Nada para confirmar — pode mandar o gasto de novo?");
     return;
   }
   if (query.data === "cancel") {
     pending.delete(chatId);
-    await bot.sendMessage(chatId, "Cancelado, nada foi salvo.");
+    await bot.sendMessage(chatId, "Beleza, cancelei — nada foi salvo.");
     return;
   }
   if (query.data !== "confirm") return;
@@ -802,6 +844,18 @@ bot.on("message", async (msg) => {
       const audio = await downloadTelegramFile(msg.voice.file_id);
       await handleExpenseInput(msg.chat.id, { audio });
     } else if (msg.text) {
+      // Papo (v1.7): saudação/agradecimento responde sem gastar IA.
+      const smallTalk = detectSmallTalk(msg.text);
+      if (smallTalk) {
+        await bot.sendMessage(msg.chat.id, smallTalkText(smallTalk));
+        return;
+      }
+      // Pergunta de consulta (v1.7): dados reais do mês, sem IA.
+      const query = detectQuery(msg.text);
+      if (query) {
+        await handleMonthQuery(msg.chat.id, query);
+        return;
+      }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor
       // vão para a importação; o resto é gasto único.
       if (classifyTextMessage(msg.text) === "statement") {
@@ -812,7 +866,7 @@ bot.on("message", async (msg) => {
     }
   } catch (err) {
     console.error("Erro ao processar mensagem:", err instanceof Error ? err.message : err);
-    await bot.sendMessage(msg.chat.id, "Algo deu errado. Tente novamente.").catch(() => undefined);
+    await bot.sendMessage(msg.chat.id, "Ops, algo deu errado por aqui. Pode tentar de novo?").catch(() => undefined);
   }
 });
 

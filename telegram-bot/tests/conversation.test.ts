@@ -1,0 +1,193 @@
+// Testes da conversa do bot (v1.7) — saudações, perguntas de
+// consulta e fallback. Tudo puro e determinístico: nenhum teste
+// chama IA, Telegram ou rede. Roda com: npm test
+import test from "node:test";
+import assert from "node:assert/strict";
+import { formatBRL } from "../src/parse.js";
+import {
+  detectQuery,
+  detectSmallTalk,
+  formatQueryAnswer,
+  greetingText,
+  humanFallbackText,
+  missingValueText,
+  monthNamePt,
+  normalizeText,
+  smallTalkText,
+  type MonthTotals,
+} from "../src/conversation.js";
+
+const TOTALS: MonthTotals = {
+  totalReceitas: 4800,
+  totalDespesas: 1234.56,
+  byCategory: [
+    { category: "Mercado", total: 500 },
+    { category: "Transporte", total: 300 },
+    { category: "Contas", total: 200 },
+    { category: "Lazer", total: 234.56 },
+  ],
+};
+const EMPTY: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [] };
+
+test("normaliza texto: minúsculas, sem acento, sem pontuação", () => {
+  assert.equal(normalizeText("  Oi, tudo bem?  "), "oi tudo bem");
+  assert.equal(normalizeText("QUANTO GASTEI COM SAÚDE?"), "quanto gastei com saude");
+});
+
+test("saudações comuns (caso do teste real: 'oi, tudo bem?')", () => {
+  assert.equal(detectSmallTalk("oi, tudo bem?"), "greeting");
+  assert.equal(detectSmallTalk("Oi"), "greeting");
+  assert.equal(detectSmallTalk("olá"), "greeting");
+  assert.equal(detectSmallTalk("bom dia"), "greeting");
+  assert.equal(detectSmallTalk("boa tarde"), "greeting");
+  assert.equal(detectSmallTalk("boa noite"), "greeting");
+  assert.equal(detectSmallTalk("e aí"), "greeting");
+  assert.equal(detectSmallTalk("tudo bem?"), "greeting");
+  assert.equal(detectSmallTalk("como vai?"), "greeting");
+});
+
+test("agradecimento responde como papo, não como gasto", () => {
+  assert.equal(detectSmallTalk("obrigado"), "thanks");
+  assert.equal(detectSmallTalk("muito obrigado!"), "thanks");
+  assert.equal(detectSmallTalk("valeu"), "thanks");
+});
+
+test("saudação não rouba gasto nem pergunta", () => {
+  assert.equal(detectSmallTalk("oi, gastei 45 no mercado"), null);
+  assert.equal(detectSmallTalk("bom dia, qual meu saldo?"), null);
+  assert.equal(detectSmallTalk("gastei 45 no mercado"), null);
+  assert.equal(detectSmallTalk("quanto gastei esse mês?"), null);
+});
+
+test("saudação menciona o que o bot faz e varia com o período do dia", () => {
+  assert.match(greetingText(9), /Bom dia!/);
+  assert.match(greetingText(15), /Boa tarde!/);
+  assert.match(greetingText(21), /Boa noite!/);
+  assert.match(greetingText(9), /quanto você gastou no mês/);
+  assert.equal(smallTalkText("thanks"), "Por nada! Se precisar de mais alguma coisa, é só falar.");
+});
+
+test("pergunta de gasto do mês (caso do teste real: 'quanto gastei esse mês?')", () => {
+  assert.deepEqual(detectQuery("quanto gastei esse mês?"), { kind: "month_spent" });
+  assert.deepEqual(detectQuery("Quando já gastei esse mês?"), { kind: "month_spent" });
+  assert.deepEqual(detectQuery("quanto eu gastei?"), { kind: "month_spent" });
+  assert.deepEqual(detectQuery("meus gastos esse mês"), { kind: "month_spent" });
+});
+
+test("pergunta de receita do mês", () => {
+  assert.deepEqual(detectQuery("quanto ganhei esse mês?"), { kind: "month_income" });
+  assert.deepEqual(detectQuery("quanto entrou esse mês?"), { kind: "month_income" });
+  assert.deepEqual(detectQuery("quanto recebi esse mês?"), { kind: "month_income" });
+});
+
+test("pergunta de saldo", () => {
+  assert.deepEqual(detectQuery("qual meu saldo?"), { kind: "month_balance" });
+  assert.deepEqual(detectQuery("quanto tenho?"), { kind: "month_balance" });
+  assert.deepEqual(detectQuery("quanto sobrou esse mês?"), { kind: "month_balance" });
+  assert.deepEqual(detectQuery("meu saldo"), { kind: "month_balance" });
+});
+
+test("pergunta de gasto por categoria", () => {
+  assert.deepEqual(detectQuery("quanto gastei com mercado esse mês?"), {
+    kind: "category_spent",
+    category: "Mercado",
+  });
+  assert.deepEqual(detectQuery("quanto gastei de alimentação esse mês?"), {
+    kind: "category_spent",
+    category: "Alimentação",
+  });
+  assert.deepEqual(detectQuery("quanto gastei com saúde?"), { kind: "category_spent", category: "Saúde" });
+  assert.deepEqual(detectQuery("gastei com mercado esse mês"), {
+    kind: "category_spent",
+    category: "Mercado",
+  });
+});
+
+test("pergunta com valor não é pergunta — é lançamento", () => {
+  assert.equal(detectQuery("gastei 45 no mercado"), null);
+  assert.equal(detectQuery("quanto gastei com mercado 45?"), null);
+  assert.equal(detectQuery("recebi 200 de freelance"), null);
+});
+
+test("gasto sem valor não vira pergunta de categoria", () => {
+  // "gastei com mercado" (sem quanto/total/mês) é um gasto ao qual
+  // falta o valor — o bot pergunta o valor, não o total da categoria.
+  assert.equal(detectQuery("gastei com mercado"), null);
+});
+
+test("texto qualquer não é pergunta", () => {
+  assert.equal(detectQuery("Ok falta identificar algo?"), null);
+  assert.equal(detectQuery("não entendi nada"), null);
+  assert.equal(detectQuery(""), null);
+});
+
+test("resposta de gasto do mês com as 3 maiores categorias", () => {
+  const a = formatQueryAnswer({ kind: "month_spent" }, "2026-12", TOTALS);
+  // formatBRL usa espaço inquebrável após "R$" — o \s casa com ele.
+  assert.match(a, /Em dezembro você gastou R\$\s1\.234,56/);
+  assert.match(a, /Mercado — R\$\s500,00/);
+  assert.match(a, /Transporte — R\$\s300,00/);
+  assert.match(a, /Lazer — R\$\s234,56/);
+  assert.doesNotMatch(a, /Contas/);
+});
+
+test("resposta de gasto do mês sem lançamentos", () => {
+  assert.equal(
+    formatQueryAnswer({ kind: "month_spent" }, "2026-12", EMPTY),
+    "Ainda não registrei nenhum gasto em dezembro."
+  );
+  assert.equal(
+    formatQueryAnswer({ kind: "month_income" }, "2026-12", EMPTY),
+    "Ainda não registrei nenhuma receita em dezembro."
+  );
+  assert.equal(
+    formatQueryAnswer({ kind: "month_balance" }, "2026-12", EMPTY),
+    "Ainda não registrei nenhum lançamento em dezembro."
+  );
+});
+
+test("resposta de receita e de saldo (com a ressalva do saldo do mês)", () => {
+  assert.match(formatQueryAnswer({ kind: "month_income" }, "2026-12", TOTALS), /Em dezembro entraram R\$\s4\.800,00/);
+  const b = formatQueryAnswer({ kind: "month_balance" }, "2026-12", TOTALS);
+  assert.match(b, /entraram R\$\s4\.800,00 e saíram R\$\s1\.234,56/);
+  assert.match(b, /Sobraram R\$\s3\.565,44/);
+  assert.match(b, /saldo do mês, não o saldo da sua conta/);
+  const neg = formatQueryAnswer(
+    { kind: "month_balance" },
+    "2026-12",
+    { totalReceitas: 100, totalDespesas: 250, byCategory: [] }
+  );
+  assert.match(neg, /Você gastou R\$\s150,00 a mais do que ganhou/);
+});
+
+test("resposta de gasto por categoria, com e sem lançamentos", () => {
+  // Compara com o próprio formatBRL para não depender do espaço
+  // inquebrável que o Intl usa após "R$".
+  assert.equal(
+    formatQueryAnswer({ kind: "category_spent", category: "Mercado" }, "2026-12", TOTALS),
+    `Em dezembro você gastou ${formatBRL(500)} com Mercado.`
+  );
+  assert.equal(
+    formatQueryAnswer({ kind: "category_spent", category: "Lazer" }, "2026-12", EMPTY),
+    "Você ainda não gastou nada com Lazer em dezembro."
+  );
+});
+
+test("nome do mês em português", () => {
+  assert.equal(monthNamePt("2026-12"), "dezembro");
+  assert.equal(monthNamePt("2026-01"), "janeiro");
+  assert.equal(monthNamePt("2026-07"), "julho");
+  assert.equal(monthNamePt("dezembro"), "dezembro");
+});
+
+test("fallback novo pergunta o que a pessoa queria (não pede valor)", () => {
+  const f = humanFallbackText();
+  assert.match(f, /Não entendi direito/);
+  assert.match(f, /lançar um gasto ou consultar alguma coisa/);
+  assert.match(f, /quanto gastei esse mês/);
+  assert.doesNotMatch(f, /Não consegui extrair o valor/);
+});
+
+test("falta de valor pede o valor de forma direta", () => {
+  assert.match(missingValueText(), /Faltou o valor/);
+});
