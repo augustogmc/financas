@@ -198,6 +198,63 @@ export async function extractDocumentLines(kind: DocumentKind, buffer: Buffer): 
   return text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
+// --- Detector de extrato colado como texto (v1.6.1) -------------------------
+// O usuário cola o CSV do extrato direto como mensagem ("04/12/2026,
+// -300.00,uuid,Transferência enviada pelo Pix - ..."). O fluxo de
+// gasto único não serve para várias transações — o texto precisa ser
+// desviado para o fluxo de importação de extrato. Detector puro e
+// testável (tests/statement.test.ts).
+
+/** Limite (estimado por caracteres) do extrato colado como texto. O
+ * Telegram limita a mensagem a 4096 caracteres; a folga cobre texto
+ * mascarado e eventuais aumentos do limite. Acima disso, o bot pede
+ * para enviar como arquivo em vez de falhar. */
+export const MAX_PASTED_STATEMENT_CHARS = 12_000;
+
+/** Data BR (DD/MM ou DD/MM/AAAA) ou ISO (AAAA-MM-DD) dentro de uma linha. */
+const STATEMENT_DATE_RE = /\b(?:\d{2}\/\d{2}(?:\/\d{4})?|\d{4}-\d{2}-\d{2})\b/;
+
+/**
+ * Valor monetário com 2 casas decimais, com sinal opcional e formato BR
+ * ou internacional: "-300.00", "-233,73", "60.00", "1.234,56". Datas
+ * ("04/12/2026") e UUIDs/contas ("6b12f954-7909-...", "1292000000572972315-2")
+ * não casam: não têm separador decimal com 2 dígitos no fim.
+ */
+const STATEMENT_AMOUNT_RE = /[+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2}\b/;
+
+function isStatementLine(line: string): boolean {
+  return STATEMENT_DATE_RE.test(line) && STATEMENT_AMOUNT_RE.test(line);
+}
+
+/**
+ * O texto parece um extrato colado? Verdadeiro quando 3 ou mais linhas
+ * combinam data + valor monetário (ex.: CSV "04/12/2026,-300.00,...").
+ * Falso para gastos normais ("gastei 45 no mercado", "almoço 30") e
+ * textos curtos — inclusive uma lista curta (1-2 linhas) com data e
+ * valor, que continua indo para o fluxo de gasto único.
+ */
+export function looksLikeStatement(text: string): boolean {
+  if (!text) return false;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 3) return false;
+  let hits = 0;
+  for (const line of lines) {
+    if (isStatementLine(line)) hits++;
+    if (hits >= 3) return true;
+  }
+  return false;
+}
+
+/**
+ * Roteamento de uma mensagem de texto: "statement" (extrato colado,
+ * vai para a importação) ou "expense" (gasto único). O roteamento vive
+ * aqui para ser testável; os dois bots (webhook e polling) usam a
+ * mesma decisão.
+ */
+export function classifyTextMessage(text: string): "statement" | "expense" {
+  return looksLikeStatement(text) ? "statement" : "expense";
+}
+
 // --- Dedupe (puro) ------------------------------------------------------------
 export interface ExistingTransaction {
   date: string;

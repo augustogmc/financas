@@ -30,11 +30,17 @@
  * foto por OCR local (nunca enviada), voz transcrita e descartada,
  * extrato com extração local + texto mascarado. Nenhum byte de imagem,
  * áudio ou documento é persistido: só em memória, descartado em seguida.
+ *
+ * v1.6.1: extrato COLADO como texto também importa (detector em
+ * statement.ts — 3+ linhas com data + valor desviam para a importação);
+ * erro transitório do Gemini (503/overloaded/429) ganha UMA tentativa
+ * extra no gasto único e no extrato.
  */
 import TelegramBot from "node-telegram-bot-api";
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 import { anonymizeText, buildExpenseContents } from "./anonymize.js";
+import { withGeminiRetry } from "./geminiRetry.js";
 import { decryptRefreshToken } from "./linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "./ocr.js";
 import { DailyUsageStore } from "./usage.js";
@@ -51,6 +57,8 @@ import {
 } from "./parse.js";
 import {
   MAX_DOCUMENT_BYTES,
+  MAX_PASTED_STATEMENT_CHARS,
+  classifyTextMessage,
   detectDocumentKind,
   extractDocumentLines,
   formatImportSummary,
@@ -85,6 +93,15 @@ if (BOT_LINK_SECRET.length < 16) {
 }
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+
+/** Uma chamada ao Gemini com UMA tentativa extra em erro transitório
+ * (503, overloaded, UNAVAILABLE, 429). 400 e erros de parse não
+ * retentam. Cada tentativa que devolve uso é registrada por quem chama. */
+type GeminiContents = { text?: string; inlineData?: { mimeType: string; data: string } }[];
+async function generateContentWithRetry(contents: GeminiContents) {
+  return withGeminiRetry(() => ai.models.generateContent({ model: GEMINI_MODEL, contents }));
+}
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
@@ -262,13 +279,10 @@ async function handleExpenseInput(
   if (parts.audio) {
     let audio: Buffer | null = parts.audio;
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: [
-          { inlineData: { mimeType: "audio/ogg", data: audio.toString("base64") } },
-          { text: geminiTranscribePrompt() },
-        ],
-      });
+      const response = await generateContentWithRetry([
+        { inlineData: { mimeType: "audio/ogg", data: audio.toString("base64") } },
+        { text: geminiTranscribePrompt() },
+      ]);
       await backendLogAiUsage(
         jwt,
         GEMINI_MODEL,
@@ -327,10 +341,9 @@ async function handleExpenseInput(
   let tokensIn = 0;
   let tokensOut = 0;
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: buildExpenseContents(geminiPrompt(today), maskedText),
-    });
+    const response = await generateContentWithRetry(
+      buildExpenseContents(geminiPrompt(today), maskedText)
+    );
     rawText = response.text ?? "";
     tokensIn = response.usageMetadata?.promptTokenCount ?? 0;
     tokensOut = response.usageMetadata?.candidatesTokenCount ?? 0;
@@ -362,12 +375,63 @@ async function handleExpenseInput(
   });
 }
 
-// --- Extrato / documento (v1.6) -----------------------------------------------
+// --- Extrato (v1.6 documento, v1.6.1 texto colado) ----------------------------
+// O fluxo é o MESMO para documento (PDF, CSV, OFX, TXT) e para extrato
+// colado como texto: linhas -> texto mascarado -> Gemini extrai a LISTA
+// -> resumo com [Importar tudo ✅] [Cancelar]. Nada é salvo antes da
+// confirmação (rascunho em memória). Quem chama já verificou permissão
+// e limites de IA.
+const pendingImports = new Map<number, ParsedExpense[]>();
+
+async function handleStatementLines(chatId: number, jwt: string, lines: string[]): Promise<void> {
+  const identifiers = await backendGetKnownIdentifiers(jwt);
+  await bot.sendChatAction(chatId, "typing");
+  const maskedText = anonymizeText(lines.join("\n"), identifiers);
+  if (!maskedText.trim()) {
+    await bot.sendMessage(chatId, "Não encontrei texto nesse extrato. Envie outro extrato ou lance os gastos um a um como texto.");
+    return;
+  }
+
+  dailyUsage.increment(todayBrasilia(), String(chatId));
+  let rawText = "";
+  try {
+    const response = await generateContentWithRetry(
+      buildExpenseContents(geminiStatementPrompt(todayBrasilia()), maskedText)
+    );
+    rawText = response.text ?? "";
+    await backendLogAiUsage(
+      jwt,
+      GEMINI_MODEL,
+      response.usageMetadata?.promptTokenCount ?? 0,
+      response.usageMetadata?.candidatesTokenCount ?? 0
+    );
+  } catch (err) {
+    console.error("Gemini falhou no extrato:", err instanceof Error ? err.message : err);
+    await bot.sendMessage(chatId, "A IA falhou ao ler esse extrato. Tente novamente.");
+    return;
+  }
+
+  const parsed = parseStatementJson(rawText);
+  if ("error" in parsed) {
+    await bot.sendMessage(chatId, parsed.error);
+    return;
+  }
+  pendingImports.set(chatId, parsed.transactions);
+  await bot.sendMessage(chatId, `${formatImportSummary(parsed.transactions)}\n\nImportar tudo?`, {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "✅ Importar tudo", callback_data: "import_confirm" },
+          { text: "❌ Cancelar", callback_data: "import_cancel" },
+        ],
+      ],
+    },
+  });
+}
+
 // PDF, CSV, OFX ou TXT: extração 100% local, texto mascarado, e só então
 // o texto mascarado vai ao Gemini para extrair a lista. O rascunho vive
 // em memória (Map); nada é salvo antes da confirmação.
-const pendingImports = new Map<number, ParsedExpense[]>();
-
 async function handleDocumentInput(
   chatId: number,
   doc: { file_id: string; file_name?: string; mime_type?: string; file_size?: number }
@@ -410,9 +474,6 @@ async function handleDocumentInput(
     return;
   }
 
-  const identifiers = await backendGetKnownIdentifiers(jwt);
-  await bot.sendChatAction(chatId, "typing");
-
   let buffer: Buffer | null = null;
   let lines: string[];
   try {
@@ -433,44 +494,51 @@ async function handleDocumentInput(
     await bot.sendMessage(chatId, "Não encontrei texto nesse arquivo. Envie outro extrato ou lance os gastos um a um como texto.");
     return;
   }
+  await handleStatementLines(chatId, jwt, lines);
+}
 
-  dailyUsage.increment(today, String(chatId));
-  const maskedText = anonymizeText(lines.join("\n"), identifiers);
-  let rawText = "";
-  try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: buildExpenseContents(geminiStatementPrompt(today), maskedText),
-    });
-    rawText = response.text ?? "";
-    await backendLogAiUsage(
-      jwt,
-      GEMINI_MODEL,
-      response.usageMetadata?.promptTokenCount ?? 0,
-      response.usageMetadata?.candidatesTokenCount ?? 0
+// Extrato COLADO como mensagem de texto (v1.6.1): o texto já está em
+// memória, sem arquivo — mascara e segue o mesmo fluxo do documento.
+// O Telegram limita a mensagem a 4096 caracteres; acima da estimativa
+// o bot pede o arquivo em vez de falhar.
+async function handlePastedStatementInput(chatId: number, text: string): Promise<void> {
+  if (text.length > MAX_PASTED_STATEMENT_CHARS) {
+    await bot.sendMessage(
+      chatId,
+      "Esse extrato colado é grande demais para eu ler por aqui. Envie o extrato como arquivo (PDF, CSV, OFX ou TXT) que eu importo tudo."
     );
+    return;
+  }
+  const today = todayBrasilia();
+  if (dailyUsage.getCount(today, String(chatId)) + 1 > AI_DAILY_LIMIT) {
+    await bot.sendMessage(chatId, `Limite diário de ${AI_DAILY_LIMIT} leituras de IA atingido. Tente novamente amanhã.`);
+    return;
+  }
+  let jwt: string;
+  try {
+    jwt = await getJwt();
   } catch (err) {
-    console.error("Gemini falhou no extrato:", err instanceof Error ? err.message : err);
-    await bot.sendMessage(chatId, "A IA falhou ao ler esse extrato. Tente novamente.");
+    await bot.sendMessage(chatId, err instanceof Error ? err.message : "Erro de login.");
     return;
   }
-
-  const parsed = parseStatementJson(rawText);
-  if ("error" in parsed) {
-    await bot.sendMessage(chatId, parsed.error);
+  try {
+    const month = today.slice(0, 7);
+    const usage = await backendGetAiUsage(jwt, month);
+    if (usage.cost_usd >= AI_MONTHLY_CAP_USD) {
+      await bot.sendMessage(
+        chatId,
+        `Teto mensal de custo de IA atingido (US$ ${AI_MONTHLY_CAP_USD.toFixed(2)} em ${month}). ` +
+          `Uso até aqui: US$ ${Number(usage.cost_usd).toFixed(4)} em ${usage.calls} leituras.`
+      );
+      return;
+    }
+  } catch (err) {
+    console.error("Falha ao consultar uso mensal:", err instanceof Error ? err.message : err);
+    await bot.sendMessage(chatId, "Não consegui verificar seu uso de IA agora. Tente novamente em instantes.");
     return;
   }
-  pendingImports.set(chatId, parsed.transactions);
-  await bot.sendMessage(chatId, `${formatImportSummary(parsed.transactions)}\n\nImportar tudo?`, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Importar tudo", callback_data: "import_confirm" },
-          { text: "❌ Cancelar", callback_data: "import_cancel" },
-        ],
-      ],
-    },
-  });
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  await handleStatementLines(chatId, jwt, lines);
 }
 
 bot.onText(/\/start/, async (msg) => {
@@ -480,7 +548,7 @@ bot.onText(/\/start/, async (msg) => {
   }
   await bot.sendMessage(
     msg.chat.id,
-    "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT.\n" +
+    "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto.\n" +
       "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
       "Comandos: /uso — seu uso de IA no mês."
   );
@@ -490,7 +558,7 @@ bot.onText(/\/ajuda/, async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   await bot.sendMessage(
     msg.chat.id,
-    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
+    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
   );
 });
 
@@ -579,7 +647,13 @@ bot.on("message", async (msg) => {
       const audio = await downloadTelegramFile(msg.voice.file_id);
       await handleExpenseInput(msg.chat.id, { audio });
     } else if (msg.text) {
-      await handleExpenseInput(msg.chat.id, { text: msg.text });
+      // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor
+      // vão para a importação; o resto é gasto único.
+      if (classifyTextMessage(msg.text) === "statement") {
+        await handlePastedStatementInput(msg.chat.id, msg.text);
+      } else {
+        await handleExpenseInput(msg.chat.id, { text: msg.text });
+      }
     }
   } catch (err) {
     console.error("Erro ao processar mensagem:", err instanceof Error ? err.message : err);

@@ -286,7 +286,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.6.0","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.6.1","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -404,7 +404,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -482,6 +482,20 @@ Nada do que identifica o usuário vai para a IA. O fluxo é:
   back-end importa com dedupe (mesma data, valor e descrição já
   existente na casa é ignorado e informado) numa só chamada auditada
   (`import_transactions`). Rascunho em `telegram_imports` (migração 0008).
+- **Extrato colado como texto (v1.6.1):** dá para colar o CSV do extrato
+  direto como mensagem. O bot detecta (`looksLikeStatement`, em
+  `telegram-bot/src/statement.ts` — 3 ou mais linhas com data + valor)
+  e desvia para o MESMO fluxo de importação do documento, com o mesmo
+  resumo, dedupe e confirmação. Gastos normais ("gastei 45 no mercado")
+  continuam no fluxo de gasto único. Texto colado grande demais (acima
+  de 12.000 caracteres, estimado) vira um pedido para enviar o extrato
+  como arquivo, em vez de falhar.
+- **Retry em erro transitório da IA (v1.6.1):** quando o Gemini devolve
+  503, overloaded, UNAVAILABLE ou 429, o bot tenta UMA vez extra no
+  gasto único e no extrato (`telegram-bot/src/geminiRetry.ts`); 400 e
+  erros de parse não são retentados. Cada tentativa que devolve uso é
+  registrada em `ai_usage` — o retry não esconde custo nem muda os
+  limites diário/mensal.
 
 **Nada é armazenado além da informação extraída:** nenhum byte de
 imagem, áudio ou documento é persistido — nada em Supabase Storage,

@@ -3,10 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  classifyTextMessage,
   csvToLines,
   dedupeCandidates,
   detectDocumentKind,
   formatImportSummary,
+  looksLikeStatement,
   normalizeDate,
   ofxToLines,
   parseStatementAmount,
@@ -106,4 +108,56 @@ test("formatImportSummary mostra totais e limita a lista", () => {
   assert.ok(s.includes("R$ 3.500,00"));
   assert.ok(s.includes("R$ 45,90"));
   assert.ok(s.includes("Mercado"));
+});
+
+// --- Detector de extrato colado como texto (v1.6.1) -------------------------
+// Amostra no formato do extrato real (dados FICTÍCIOS, mesma estrutura:
+// CSV "data,valor,uuid,descrição", com conta, CNPJ e nomes de banco).
+const PASTED_STATEMENT = [
+  "Agência: 1 Conta: 12345678-9",
+  "04/12/2026,-300.00,aaaaaaaa-1111-2222-3333-444444444444,Aplicação RDB",
+  "04/12/2026,-233.73,bbbbbbbb-1111-2222-3333-444444444444,Transferência enviada pelo Pix - ENERGIA EXEMPLO - 12.345.678/0001-90 - BCO EXEMPLO S.A. (0001)",
+  "04/12/2026,-99.00,cccccccc-1111-2222-3333-444444444444,Transferência enviada pelo Pix - LOJA EXEMPLO - 98.765.432/0001-10 - CAIXA EXEMPLO (0104)",
+  "05/12/2026,60.00,dddddddd-1111-2222-3333-444444444444,Transferência Recebida - Fulana de Tal - NU PAGAMENTOS - IP (0260)",
+].join("\n");
+
+test("looksLikeStatement detecta extrato CSV colado", () => {
+  assert.equal(looksLikeStatement(PASTED_STATEMENT), true);
+});
+
+test("looksLikeStatement detecta lista simples com data e valor (3 linhas)", () => {
+  const text = ["04/12,-300,00,Transferência Pix", "05/12,-99,90,Aplicação RDB", "06/12,60,00,Transferência Recebida"].join("\n");
+  assert.equal(looksLikeStatement(text), true);
+});
+
+test("looksLikeStatement aceita data ISO e valor sem sinal", () => {
+  const text = ["2026-12-04 300.00 Aplicação", "2026-12-05 99.00 Pix enviado", "2026-12-06 60.00 Pix recebido"].join("\n");
+  assert.equal(looksLikeStatement(text), true);
+});
+
+test("looksLikeStatement recusa gastos normais", () => {
+  assert.equal(looksLikeStatement("gastei 45 no mercado"), false);
+  assert.equal(looksLikeStatement("recebi 200 de freelance"), false);
+  assert.equal(looksLikeStatement("almoço 30"), false);
+  assert.equal(looksLikeStatement("gastei 45,90 no mercado ontem"), false);
+});
+
+test("looksLikeStatement recusa menos de 3 linhas com data e valor", () => {
+  assert.equal(looksLikeStatement("04/12/2026,-300.00,aaaaaaaa-1111-2222-3333-444444444444,Aplicação RDB"), false);
+  const two = [
+    "04/12/2026,-300.00,aaaaaaaa-1111-2222-3333-444444444444,Aplicação RDB",
+    "05/12/2026,60.00,dddddddd-1111-2222-3333-444444444444,Transferência Recebida",
+  ].join("\n");
+  assert.equal(looksLikeStatement(two), false);
+});
+
+test("looksLikeStatement recusa listas sem data ou sem valor", () => {
+  assert.equal(looksLikeStatement("mercado 45,90\nuber 22,50\nfarmácia 30,00"), false);
+  assert.equal(looksLikeStatement("05/12 mercado\n06/12 uber\n07/12 farmácia"), false);
+  assert.equal(looksLikeStatement(""), false);
+});
+
+test("classifyTextMessage roteia extrato e gasto único", () => {
+  assert.equal(classifyTextMessage(PASTED_STATEMENT), "statement");
+  assert.equal(classifyTextMessage("gastei 45 no mercado"), "expense");
 });
