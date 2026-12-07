@@ -25,7 +25,7 @@ app — sem mexer na Vercel a cada convite.
 > só pode consultar não consegue escrever, nem pelo app, nem pelo bot, nem
 > pelo MCP (o RLS e o back-end bloqueiam os dois lados).
 
-## Arquitetura (texto) — v1.5
+## Arquitetura (texto) — v1.6
 
 ```
 Usuário (navegador)
@@ -45,6 +45,10 @@ Usuário (Telegram)
         ├─> Onboarding (v1.5): após /vincular, oferece configurar a
         │   conta em 3 perguntas (renda, custos fixos, meta); estado em
         │   telegram_onboarding; só salva no resumo, com auditoria
+        ├─> Anonimização (v1.6): texto mascarado antes da IA; foto por
+        │   OCR local (nunca enviada); voz transcrita e descartada;
+        │   extrato com extração local + texto mascarado; nenhum byte
+        │   de imagem/áudio/documento é persistido
         ├─> Gemini (extrai o gasto como JSON; custo medido em ai_usage)
         ├─> Confirmação com botões inline (rascunho em telegram_pending,
         │   só salva após Confirmar; expira em 30 minutos)
@@ -215,6 +219,10 @@ Regras:
    e `profiles.monthly_income` para o onboarding guiado (v1.5, abaixo).
    **Ordem de deploy da v1.5: aplique a 0007 ANTES de subir o código** —
    o webhook v1.5 lê/grava `telegram_onboarding` a cada mensagem do bot.
+   A oitava cria `telegram_imports` (rascunho da importação de extrato,
+   com RLS próprio) para a anonimização e o extrato (v1.6, abaixo).
+   **Ordem de deploy da v1.6: aplique a 0008 ANTES de subir o código** —
+   o webhook v1.6 grava o rascunho da importação a cada documento recebido.
    - Alternativa com CLI: `supabase link --project-ref SEU-PROJETO` e
      `supabase db push` (os arquivos já estão em `supabase/migrations/`).
 4. Copie em **Settings > API**: a **Project URL** e a **anon public key**.
@@ -278,7 +286,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.5.0","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.6.0","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -396,7 +404,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -445,6 +453,68 @@ chat com o passo atual e as respostas em `jsonb`, RLS só para o próprio
 usuário; o bot lê/grava com o JWT do vínculo. A máquina de estados é
 pura e testável em `telegram-bot/src/onboarding.ts` (testes em
 `telegram-bot/tests/onboarding.test.ts`).
+
+### Privacidade e anonimização (v1.6)
+
+Nada do que identifica o usuário vai para a IA. O fluxo é:
+
+- **Texto:** mascarado antes de montar o `contents` do Gemini
+  (`telegram-bot/src/anonymize.ts` — `maskText` + `maskKnownIdentifiers`):
+  CPF, CNPJ, cartão, agência/conta, telefone BR, e-mail, CEP, chave PIX
+  (UUID), RG, e os e-mails da casa (e as partes locais, ex. "augustogmc").
+  Valores e datas de gasto sobrevivem: "gastei 45 no mercado" chega
+  intacto à IA. O prompt ainda instrui o modelo a nunca repetir
+  identificadores (defesa em profundidade).
+- **Foto:** NUNCA enviada ao Gemini. OCR local com tesseract.js
+  (`telegram-bot/src/ocr.ts`, idiomas por+eng) lê o cupom e só o texto
+  mascarado segue. Se o OCR falhar ou demorar (timeout de 30s), o bot
+  pede o gasto como texto — nunca manda a imagem.
+- **Voz:** o áudio vai ao Gemini SÓ para transcrever; o texto transcrito
+  é mascarado antes de qualquer outro uso da IA. A voz consome 2
+  chamadas de IA (transcrever + extrair). O buffer de áudio vive só em
+  memória e é descartado logo após a transcrição.
+- **Extrato (PDF, CSV, OFX, TXT):** o texto é extraído 100% localmente
+  (`telegram-bot/src/statement.ts` — PDF via pdf-parse; CSV/OFX com parse
+  determinístico por regex, sem IA), mascarado, e só então o texto
+  mascarado vai ao Gemini para extrair a lista de transações. O bot
+  mostra o resumo (quantidade, totais, lista) com [Importar tudo ✅]
+  [Cancelar]; nada é salvo antes da confirmação. No Confirmar, o
+  back-end importa com dedupe (mesma data, valor e descrição já
+  existente na casa é ignorado e informado) numa só chamada auditada
+  (`import_transactions`). Rascunho em `telegram_imports` (migração 0008).
+
+**Nada é armazenado além da informação extraída:** nenhum byte de
+imagem, áudio ou documento é persistido — nada em Supabase Storage,
+nenhuma coluna com bytes, nenhum arquivo em disco, nada em logs. Os
+buffers vivem só em memória durante o processamento e são descartados
+em seguida; só o gasto, a receita ou a meta extraída vira
+transação/meta/orçamento. (Exceção que não é dado do usuário: os
+arquivos de modelo do OCR — dados de idioma por+eng — ficam em cache em
+`/tmp/tessdata`, efêmero, e somem com a instância.)
+
+**Limites honestos — o que NÃO foi possível anonimizar:**
+
+- **Nomes soltos em texto livre** ("paguei 50 pro João", "Pix recebido
+  de Maria Silva"): não há como mascarar por regex sem NER, e NER local
+  não foi implementado. O nome chega ao Gemini dentro do texto mascarado;
+  o prompt instrui o modelo a não repeti-lo e a descrição salva é
+  genérica. Se o extrato vier com nomes de contrapartes, eles também
+  passam — a importação só guarda a descrição genérica.
+- **Voz é biométrica:** não dá para anonimizar o áudio antes da
+  transcrição. Ele é processado pelo Google para transcrever e descartado
+  em seguida, sem armazenamento do nosso lado. Quem não quiser que a voz
+  vá ao Google deve enviar o gasto como texto.
+- **Foto (OCR) no serverless:** a primeira carga do tesseract baixa os
+  dados de idioma (~7,6 MB) — na rede lenta do ambiente de testes levou
+  203s; com o cache em `/tmp` as cargas seguintes levam < 1s e a leitura
+  ~1s. Na Vercel o tempo da primeira carga não foi medido: se passar de
+  30s, o bot pede o gasto como texto (fallback), em vez de travar ou
+  mandar a foto para a IA.
+- **Plano gratuito do Gemini:** nos termos do Google, o conteúdo enviado
+  no plano gratuito pode ser usado para melhorar produtos e passar por
+  revisão humana — por isso a anonimização existe. No plano pago (com
+  faturamento ativo no Google Cloud), o Google diz não usar os dados
+  para melhorar produtos.
 
 Regras:
 - Quem só pode consultar (`can_add=false`) NÃO faz onboarding — o bot

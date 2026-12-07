@@ -21,16 +21,30 @@ categorias, mesma confirmação com botões, mesmo registro de uso).
 Só muda o transporte e onde o rascunho e o contador vivem — porque
 função serverless não tem memória nem disco persistente entre chamadas.
 
-## Como funciona
+## Como funciona (v1.6: anonimizado)
 
 ```
-Você no Telegram (texto / foto da nota / voz)
-  -> Bot baixa o arquivo (foto/voz) e manda ao Gemini
+Você no Telegram (texto / foto da nota / voz / extrato)
+  -> Texto: mascarado (CPF, conta, e-mail etc.) antes da IA
+  -> Foto: OCR LOCAL (tesseract.js) — a imagem nunca vai para a IA;
+     só o texto lido, mascarado, segue
+  -> Voz: vai ao Gemini SÓ para transcrever; o texto transcrito é
+     mascarado antes de qualquer outro uso da IA; o áudio é descartado
+  -> Extrato (PDF/CSV/OFX/TXT): texto extraído 100% localmente,
+     mascarado, e só o texto mascarado vai ao Gemini
   -> Gemini devolve JSON: {type, description, amount, category, date}
+     (ou a lista, no caso do extrato)
   -> Bot mostra o que entendeu e pede confirmação (botões inline)
-  -> Confirmar: POST /api/transactions no back-end com o JWT do usuário
+  -> Confirmar: POST /api/transactions (ou /api/transactions/import)
+     no back-end com o JWT do usuário
   -> Supabase com RLS + linha em audit_logs (gravada pelo back-end)
 ```
+
+Nenhum byte de imagem, áudio ou documento é persistido: nada em
+Storage, nenhuma coluna com bytes, nenhum arquivo em disco, nada em
+logs — só em memória, descartado em seguida. Detalhes e limites (ex.:
+nomes em texto livre não são mascaráveis) no `README.md` principal,
+seção "Privacidade e anonimização (v1.6)".
 
 - **Categorias:** exatamente as do app (`src/lib/categories.ts`,
   copiadas em `src/categories.ts`). Categoria fora da lista vira `Outros`.

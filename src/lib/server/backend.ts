@@ -71,9 +71,11 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
+import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js";
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
+import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.5.0";
+export const BACKEND_VERSION = "1.6.0";
 
 export class HttpError extends Error {
   status: number;
@@ -663,6 +665,130 @@ export async function takePendingExpense(
   if (expired) return null;
   return (data as { expense: PendingExpense }).expense;
 }
+
+// --- Anonimização: identificadores conhecidos (v1.6) ----------------------
+// E-mails do usuário e dos demais membros da casa (visíveis pela
+// política profiles_select_household) viram identificadores a mascarar
+// antes de qualquer texto ir para a IA — ex.: "augustogmc".
+export async function getKnownIdentifiers(auth: Authed): Promise<string[]> {
+  try {
+    const { data: members, error } = await auth.db
+      .from("household_members")
+      .select("user_id")
+      .eq("household_id", auth.household.id);
+    if (error || !members) return [];
+    const ids = (members as { user_id: string }[]).map((m) => m.user_id);
+    if (!ids.length) return [];
+    const { data: profiles, error: e2 } = await auth.db.from("profiles").select("email").in("id", ids);
+    if (e2 || !profiles) return [];
+    return collectKnownIdentifiers((profiles as { email: string }[]).map((p) => p.email));
+  } catch {
+    return [];
+  }
+}
+
+// --- Importação de extrato do bot (v1.6) ------------------------------------
+// O rascunho da importação vive em telegram_imports (migração 0008), um
+// por (usuário, chat), expira em 30 minutos como o gasto pendente. Não
+// reutilizamos telegram_pending: o formato é outro (lista de transações)
+// e o callback de confirmação é outro ("import_confirm"). Nada é salvo
+// em `transactions` antes do Confirmar.
+export const IMPORT_EXPIRY_MINUTES = 30;
+
+export async function saveImportDraft(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number,
+  transactions: PendingExpense[]
+): Promise<void> {
+  const { error } = await db.from("telegram_imports").upsert(
+    { user_id: userId, chat_id: chatId, transactions },
+    { onConflict: "user_id,chat_id" }
+  );
+  if (error) throw new Error(error.message);
+}
+
+export async function takeImportDraft(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number
+): Promise<PendingExpense[] | null> {
+  const { data, error } = await db
+    .from("telegram_imports")
+    .select("transactions,created_at")
+    .eq("user_id", userId)
+    .eq("chat_id", chatId)
+    .single();
+  if (error || !data) return null;
+  const createdAt = new Date((data as { created_at: string }).created_at).getTime();
+  const expired = Date.now() - createdAt > IMPORT_EXPIRY_MINUTES * 60_000;
+  await db.from("telegram_imports").delete().eq("user_id", userId).eq("chat_id", chatId);
+  if (expired) return null;
+  const list = (data as { transactions: unknown }).transactions;
+  return Array.isArray(list) ? (list as PendingExpense[]) : null;
+}
+
+export async function deleteImportDraft(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number
+): Promise<void> {
+  const { error } = await db
+    .from("telegram_imports")
+    .delete()
+    .eq("user_id", userId)
+    .eq("chat_id", chatId);
+  if (error) throw new Error(error.message);
+}
+
+export const importTransactionsSchema = z.object({
+  transactions: z.array(
+    z.object({
+      type: z.enum(["receita", "despesa"]),
+      description: z.string().min(1),
+      amount: z.number().positive(),
+      category: z.string().min(1),
+      date: z.string().regex(DATE_RE),
+    })
+  ).min(1).max(200),
+});
+
+/**
+ * Importa o extrato confirmado: dedupe contra o que a casa já tem
+ * (mesma data, valor e descrição) e grava só os novos, um a um pelo
+ * handler de transação (mesma validação e RLS). Uma só linha de
+ * auditoria para o lote (tool "import_transactions").
+ */
+export const importTransactions: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
+  const input = importTransactionsSchema.parse(body ?? {});
+  const dates = input.transactions.map((t) => t.date);
+  const minDate = dates.reduce((a, b) => (a < b ? a : b));
+  const maxDate = dates.reduce((a, b) => (a > b ? a : b));
+  const { data: existing, error } = await auth.db
+    .from("transactions")
+    .select("date,amount,description")
+    .eq("household_id", auth.household.id)
+    .gte("date", minDate)
+    .lte("date", maxDate);
+  if (error) throw new Error(error.message);
+  const { unique, duplicates } = dedupeCandidates(
+    input.transactions,
+    ((existing ?? []) as { date: string; amount: number; description: string }[]).map((e) => ({
+      date: e.date,
+      amount: Number(e.amount),
+      description: e.description,
+    }))
+  );
+  for (const tx of unique) {
+    await addTransaction(auth, tx as unknown as Record<string, unknown>, {});
+  }
+  return {
+    entityType: "transaction",
+    entityId: null,
+    result: { imported: unique.length, duplicates: duplicates.length, total: input.transactions.length },
+  };
+};
 
 // --- Onboarding do bot (v1.5) ---------------------------------------------
 // Estado por chat em telegram_onboarding (migração 0007): o webhook não

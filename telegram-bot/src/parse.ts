@@ -118,6 +118,73 @@ export function parseAmount(input: string): number | null {
   return Math.round(n * 100) / 100;
 }
 
+/**
+ * Valida a LISTA de transações devolvida pelo Gemini para um extrato.
+ * Aceita objeto {"transactions": [...]} ou string com o JSON embutido.
+ * Cada item passa pelas mesmas regras do gasto único (tipo, valor,
+ * categoria válida, data válida ou hoje). Limita a 200 lançamentos.
+ */
+export function parseStatementJson(
+  input: unknown
+): { transactions: ParsedExpense[] } | { error: string } {
+  let obj: unknown = input;
+  if (typeof input === "string") {
+    const match = input.match(/\{[\s\S]*\}/);
+    if (!match) return { error: "Não encontrei lançamentos nesse extrato." };
+    try {
+      obj = JSON.parse(match[0]);
+    } catch {
+      return { error: "Não consegui ler a resposta da IA sobre o extrato." };
+    }
+  }
+  if (!obj || typeof obj !== "object") return { error: "Resposta da IA inválida." };
+  const list = (obj as Record<string, unknown>).transactions;
+  if (!Array.isArray(list) || list.length === 0) {
+    return { error: "Não encontrei lançamentos nesse extrato." };
+  }
+  const transactions: ParsedExpense[] = [];
+  for (const item of list.slice(0, 200)) {
+    const parsed = parseExpenseJson(item);
+    if ("expense" in parsed) transactions.push(parsed.expense);
+  }
+  if (!transactions.length) {
+    return { error: "Não consegui extrair nenhum lançamento válido desse extrato." };
+  }
+  return { transactions };
+}
+
+/**
+ * Prompt para transcrever um áudio de voz (etapa 1 da voz). Só
+ * transcrição: a extração do gasto acontece depois, a partir do texto
+ * transcrito E MASCARADO.
+ */
+export function geminiTranscribePrompt(): string {
+  return [
+    "Transcreva este áudio em português, palavra por palavra.",
+    "Responda SOMENTE com a transcrição, sem comentários e sem formatação.",
+    "Se não houver fala compreensível, responda apenas: [sem fala]",
+  ].join("\n");
+}
+
+/**
+ * Prompt para extrair a LISTA de transações de um extrato já mascarado.
+ * O texto que chega aqui nunca contém CPF, conta, e-mail ou outros
+ * identificadores — eles foram mascarados antes. Mesmo assim, o prompt
+ * reforça para o modelo não inventar nem repetir identificadores.
+ */
+export function geminiStatementPrompt(today: string): string {
+  return [
+    "Você extrai a lista de lançamentos de um extrato bancário em português.",
+    "O texto já foi anonimizado: identificadores pessoais aparecem como [CPF], [CONTA], [E-MAIL] etc. — nunca os repita nem tente reconstruí-los.",
+    "Responda SOMENTE com um JSON, sem texto ao redor:",
+    '{"transactions": [{"type": "receita" | "despesa", "description": "texto curto e genérico", "amount": 123.45, "category": "uma das categorias", "date": "AAAA-MM-DD"}]}',
+    expenseCategoriesForPrompt(),
+    `Hoje é ${today}. Se a data não estiver informada, use hoje.`,
+    "Use a descrição do lançamento como aparece no extrato (ex.: nome do estabelecimento), sem incluir nomes de pessoas, CPFs, contas ou e-mails.",
+    "Se não houver nenhum lançamento com valor, devolva {\"transactions\": []}.",
+  ].join("\n");
+}
+
 export function formatExpense(expense: ParsedExpense): string {
   const sign = expense.type === "receita" ? "+" : "-";
   return `${sign} ${brl.format(expense.amount)}\n${expense.description}\nCategoria: ${expense.category}\nData: ${expense.date}`;
@@ -140,5 +207,6 @@ export function geminiPrompt(today: string): string {
     expenseCategoriesForPrompt(),
     `Hoje é ${today}. Se a data não estiver informada, use hoje.`,
     "Se não houver valor, devolva amount 0.",
+    "Nunca repita nem invente nomes de pessoas, CPFs, contas, e-mails, telefones ou outros identificadores pessoais na resposta: a descrição deve ser genérica (ex.: 'Mercado', 'Uber', 'Salário').",
   ].join("\n");
 }

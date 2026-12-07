@@ -43,6 +43,27 @@
  * resumo — o salvamento passa por runAudited (saveOnboarding) com o
  * JWT do usuário. Quem só consulta não faz onboarding.
  *
+ * PRIVACIDADE (v1.6): nada do que identifica o usuário vai para a IA.
+ * - Texto: mascarado (telegram-bot/src/anonymize.ts — CPF, CNPJ,
+ *   cartão, conta, telefone, e-mail, CEP, PIX, RG + e-mails da casa)
+ *   antes de montar o `contents` do Gemini.
+ * - Foto: NUNCA enviada ao Gemini. OCR local (tesseract.js) lê o
+ *   cupom e só o texto mascarado segue. Se o OCR falhar, o bot pede
+ *   o gasto como texto — nunca manda a imagem.
+ * - Voz: vai ao Gemini SÓ para transcrever (áudio é biométrico e não
+ *   dá para anonimizar antes da transcrição); o texto transcrito é
+ *   mascarado antes de qualquer outro uso da IA. O buffer de áudio
+ *   vive só em memória e é descartado logo após a transcrição.
+ * - Documento/extrato (PDF, CSV, OFX, TXT): texto extraído 100%
+ *   localmente, mascarado, e só então o texto mascarado vai ao Gemini
+ *   para extrair a lista de transações. A importação só salva após
+ *   confirmação, com dedupe (migração 0008: telegram_imports).
+ * - NENHUM byte de imagem, áudio ou documento é persistido: nada em
+ *   Storage, nenhuma coluna com bytes, nenhum arquivo em disco, nada
+ *   em logs. Só a informação extraída vira transação/meta/orçamento.
+ * - Nomes soltos em texto livre ("paguei 50 pro João") NÃO são
+ *   mascaráveis por regex — limite documentado no README.
+ *
  * Regras reaproveitadas sem duplicar: parse e prompt do Gemini
  * (telegram-bot/src/parse.ts), preços (telegram-bot/src/pricing.ts) e
  * cifra do vínculo (telegram-bot/src/linkCrypto.ts).
@@ -60,15 +81,26 @@
  */
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
+import { anonymizeText, buildExpenseContents } from "../../../telegram-bot/src/anonymize.js";
 import { decryptRefreshToken, encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
-import { estimateCostUsd } from "../../../telegram-bot/src/pricing.js";
+import { OcrUnavailable, ocrImage } from "../../../telegram-bot/src/ocr.js";
 import {
   formatExpense,
   geminiPrompt,
+  geminiStatementPrompt,
+  geminiTranscribePrompt,
   parseExpenseJson,
+  parseStatementJson,
   todayBrasilia,
   type ParsedExpense,
 } from "../../../telegram-bot/src/parse.js";
+import { estimateCostUsd } from "../../../telegram-bot/src/pricing.js";
+import {
+  MAX_DOCUMENT_BYTES,
+  detectDocumentKind,
+  extractDocumentLines,
+  formatImportSummary,
+} from "../../../telegram-bot/src/statement.js";
 import {
   VIEWER_MSG,
   alreadyConfiguredText,
@@ -88,16 +120,21 @@ import {
   authenticate,
   consumeTelegramLinkCode,
   countAiUsageToday,
+  deleteImportDraft,
   deleteOnboardingState,
   fetchTelegramLinkByChat,
+  getKnownIdentifiers,
   getOnboardingContext,
   getOnboardingState,
+  importTransactions,
   logAiUsage,
   monthAiUsageTotals,
   runAudited,
+  saveImportDraft,
   saveOnboarding,
   saveOnboardingState,
   savePendingExpense,
+  takeImportDraft,
   takePendingExpense,
   type Authed,
   type TelegramLink,
@@ -117,6 +154,7 @@ export interface TelegramMessage {
   caption?: string;
   photo?: { file_id: string }[];
   voice?: { file_id: string };
+  document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
 }
 
 export interface TelegramCallbackQuery {
@@ -308,7 +346,84 @@ async function logAiUsageFor(cfg: BotConfig, jwt: string, model: string, tokensI
   }
 }
 
-// --- Fluxo do gasto ----------------------------------------------------------
+// --- Fluxo do gasto (v1.6: anonimizado) --------------------------------------
+// Freios de IA (diário + teto mensal), reutilizados pelo gasto e pelo
+// extrato. Devolve false (e já avisa o usuário) quando bloqueado.
+// `callsNeeded`: a voz gasta 2 chamadas (transcrever + extrair).
+async function aiLimitsOk(
+  cfg: BotConfig,
+  auth: Authed,
+  chatId: number,
+  callsNeeded = 1
+): Promise<boolean> {
+  const today = todayBrasilia();
+  const usedToday = await countAiUsageToday(auth.db, auth.userId);
+  if (usedToday + callsNeeded > cfg.aiDailyLimit) {
+    await sendMessage(cfg, chatId, `Limite diário de ${cfg.aiDailyLimit} leituras de IA atingido. Tente novamente amanhã.`);
+    return false;
+  }
+  try {
+    const month = today.slice(0, 7);
+    const usage = await monthAiUsageTotals(auth.db, auth.userId, month);
+    if (usage.cost_usd >= cfg.aiMonthlyCapUsd) {
+      await sendMessage(
+        cfg,
+        chatId,
+        `Teto mensal de custo de IA atingido (US$ ${cfg.aiMonthlyCapUsd.toFixed(2)} em ${month}). ` +
+          `Uso até aqui: US$ ${Number(usage.cost_usd).toFixed(4)} em ${usage.calls} leituras.`
+      );
+      return false;
+    }
+  } catch (err) {
+    console.error("Falha ao consultar uso mensal:", err instanceof Error ? err.message : err);
+    await sendMessage(cfg, chatId, "Não consegui verificar seu uso de IA agora. Tente novamente em instantes.");
+    return false;
+  }
+  return true;
+}
+
+/** Uma chamada de TEXTO ao Gemini. Só texto já mascarado entra aqui. */
+async function callGeminiText(
+  cfg: BotConfig,
+  prompt: string,
+  maskedText: string
+): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
+  const ai = new GoogleGenAI({ apiKey: cfg.geminiApiKey });
+  const response = await ai.models.generateContent({
+    model: cfg.geminiModel,
+    contents: buildExpenseContents(prompt, maskedText),
+  });
+  return {
+    text: response.text ?? "",
+    tokensIn: response.usageMetadata?.promptTokenCount ?? 0,
+    tokensOut: response.usageMetadata?.candidatesTokenCount ?? 0,
+  };
+}
+
+/**
+ * Transcreve um áudio (o ÚNICO uso de bytes de áudio na IA). O buffer é
+ * descartado por quem chama, logo após esta chamada. Devolve o texto
+ * transcrito — que ainda será MASCARADO antes de qualquer outro uso da IA.
+ */
+async function transcribeAudio(
+  cfg: BotConfig,
+  audio: Buffer
+): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
+  const ai = new GoogleGenAI({ apiKey: cfg.geminiApiKey });
+  const response = await ai.models.generateContent({
+    model: cfg.geminiModel,
+    contents: [
+      { inlineData: { mimeType: "audio/ogg", data: audio.toString("base64") } },
+      { text: geminiTranscribePrompt() },
+    ],
+  });
+  return {
+    text: response.text ?? "",
+    tokensIn: response.usageMetadata?.promptTokenCount ?? 0,
+    tokensOut: response.usageMetadata?.candidatesTokenCount ?? 0,
+  };
+}
+
 async function handleExpenseInput(
   cfg: BotConfig,
   auth: Authed,
@@ -327,49 +442,80 @@ async function handleExpenseInput(
   }
 
   const today = todayBrasilia();
+  const callsNeeded = parts.audio ? 2 : 1; // voz: transcrever + extrair.
+  if (!(await aiLimitsOk(cfg, auth, chatId, callsNeeded))) return;
 
-  // Freio diário (conta chamadas registradas em ai_usage hoje).
-  const usedToday = await countAiUsageToday(auth.db, auth.userId);
-  if (usedToday >= cfg.aiDailyLimit) {
-    await sendMessage(cfg, chatId, `Limite diário de ${cfg.aiDailyLimit} leituras de IA atingido. Tente novamente amanhã.`);
-    return;
-  }
-
-  // Teto mensal: consulta antes de gastar cota do Gemini.
-  try {
-    const month = today.slice(0, 7);
-    const usage = await monthAiUsageTotals(auth.db, auth.userId, month);
-    if (usage.cost_usd >= cfg.aiMonthlyCapUsd) {
-      await sendMessage(
-        cfg,
-        chatId,
-        `Teto mensal de custo de IA atingido (US$ ${cfg.aiMonthlyCapUsd.toFixed(2)} em ${month}). ` +
-          `Uso até aqui: US$ ${Number(usage.cost_usd).toFixed(4)} em ${usage.calls} leituras.`
-      );
-      return;
-    }
-  } catch (err) {
-    console.error("Falha ao consultar uso mensal:", err instanceof Error ? err.message : err);
-    await sendMessage(cfg, chatId, "Não consegui verificar seu uso de IA agora. Tente novamente em instantes.");
-    return;
-  }
+  // Identificadores conhecidos (e-mails da casa) para mascarar junto.
+  const identifiers = await getKnownIdentifiers(auth);
 
   await sendChatAction(cfg, chatId, "typing");
 
-  const contents: { text?: string; inlineData?: { mimeType: string; data: string } }[] = [];
-  if (parts.image) contents.push({ inlineData: { mimeType: "image/jpeg", data: parts.image.toString("base64") } });
-  if (parts.audio) contents.push({ inlineData: { mimeType: "audio/ogg", data: parts.audio.toString("base64") } });
-  contents.push({ text: `${geminiPrompt(today)}${parts.text ? `\nMensagem: ${parts.text}` : ""}` });
+  // Prepara o TEXTO MASCARADO — a única coisa que a extração vê.
+  let maskedText = "";
+  if (parts.audio) {
+    // Voz: transcreve, descarta o áudio IMEDIATAMENTE, mascara o texto.
+    // O áudio é biométrico e não pode ser anonimizado antes da
+    // transcrição — vai ao Google só para transcrever e é descartado.
+    let audio: Buffer | null = parts.audio;
+    try {
+      const t = await transcribeAudio(cfg, audio);
+      await logAiUsageFor(cfg, jwt, cfg.geminiModel, t.tokensIn, t.tokensOut);
+      const transcript = (t.text ?? "").trim();
+      if (!transcript || transcript === "[sem fala]") {
+        await sendMessage(cfg, chatId, "Não consegui ouvir nada nesse áudio. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        return;
+      }
+      maskedText = anonymizeText(transcript, identifiers);
+    } catch (err) {
+      console.error("Transcrição falhou:", err instanceof Error ? err.message : err);
+      await sendMessage(cfg, chatId, "Não consegui transcrever o áudio. Envie o gasto como texto.");
+      return;
+    } finally {
+      audio = null; // buffer descartado: nunca é gravado nem reutilizado.
+    }
+  } else if (parts.image) {
+    // Foto: OCR LOCAL — a imagem nunca vai para o Gemini. Se o OCR
+    // falhar, pede texto em vez de mandar a foto.
+    let image: Buffer | null = parts.image;
+    try {
+      const ocrText = await ocrImage(image);
+      const combined = [ocrText, parts.text ?? ""].filter(Boolean).join("\n");
+      if (!combined.trim()) {
+        await sendMessage(cfg, chatId, "Não consegui ler nada nessa foto. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”.");
+        return;
+      }
+      maskedText = anonymizeText(combined, identifiers);
+    } catch (err) {
+      if (err instanceof OcrUnavailable) {
+        await sendMessage(
+          cfg,
+          chatId,
+          "Não consegui ler essa foto aqui no servidor. Envie o gasto como texto — por exemplo: “gastei 45 no mercado”."
+        );
+        return;
+      }
+      console.error("OCR falhou:", err instanceof Error ? err.message : err);
+      await sendMessage(cfg, chatId, "Não consegui ler essa foto. Envie o gasto como texto.");
+      return;
+    } finally {
+      image = null; // buffer descartado: nunca é gravado nem reutilizado.
+    }
+  } else if (parts.text) {
+    maskedText = anonymizeText(parts.text, identifiers);
+  }
+  if (!maskedText.trim()) {
+    await sendMessage(cfg, chatId, "Não entendi — envie o gasto como texto, por exemplo: “gastei 45 no mercado”.");
+    return;
+  }
 
   let rawText = "";
   let tokensIn = 0;
   let tokensOut = 0;
   try {
-    const ai = new GoogleGenAI({ apiKey: cfg.geminiApiKey });
-    const response = await ai.models.generateContent({ model: cfg.geminiModel, contents });
-    rawText = response.text ?? "";
-    tokensIn = response.usageMetadata?.promptTokenCount ?? 0;
-    tokensOut = response.usageMetadata?.candidatesTokenCount ?? 0;
+    const r = await callGeminiText(cfg, geminiPrompt(today), maskedText);
+    rawText = r.text;
+    tokensIn = r.tokensIn;
+    tokensOut = r.tokensOut;
   } catch (err) {
     console.error("Gemini falhou:", err instanceof Error ? err.message : err);
     await sendMessage(cfg, chatId, "A IA falhou ao ler isso. Tente novamente.");
@@ -392,6 +538,92 @@ async function handleExpenseInput(
     [
       { text: "✅ Confirmar", callback_data: "confirm" },
       { text: "❌ Cancelar", callback_data: "cancel" },
+    ],
+  ]);
+}
+
+// --- Extrato / documento (v1.6) ------------------------------------------------
+// PDF, CSV, OFX ou TXT: texto extraído 100% localmente, mascarado, e só
+// então o texto mascarado vai ao Gemini para extrair a LISTA de
+// transações. Nada é salvo antes da confirmação (rascunho em
+// telegram_imports, com dedupe no Confirmar).
+async function handleDocumentInput(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  doc: { file_id: string; file_name?: string; mime_type?: string; file_size?: number }
+): Promise<void> {
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode importar extratos. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+  const kind = detectDocumentKind(doc.file_name ?? "", doc.mime_type ?? "");
+  if (!kind) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Esse formato não é aceito. Envie o extrato como PDF, CSV, OFX ou TXT."
+    );
+    return;
+  }
+  if (doc.file_size !== undefined && doc.file_size > MAX_DOCUMENT_BYTES) {
+    await sendMessage(cfg, chatId, "Esse arquivo é grande demais (limite de 5 MB). Envie um extrato menor.");
+    return;
+  }
+  if (!(await aiLimitsOk(cfg, auth, chatId, 1))) return;
+
+  const identifiers = await getKnownIdentifiers(auth);
+  await sendChatAction(cfg, chatId, "typing");
+
+  // Baixa, extrai o texto LOCALMENTE e descarta o buffer em seguida.
+  let buffer: Buffer | null = null;
+  let lines: string[];
+  try {
+    buffer = await downloadTelegramFile(cfg, doc.file_id);
+    if (buffer.length > MAX_DOCUMENT_BYTES) {
+      await sendMessage(cfg, chatId, "Esse arquivo é grande demais (limite de 5 MB). Envie um extrato menor.");
+      return;
+    }
+    lines = await extractDocumentLines(kind, buffer);
+  } catch (err) {
+    console.error("Falha ao ler o documento:", err instanceof Error ? err.message : err);
+    await sendMessage(cfg, chatId, "Não consegui ler esse arquivo. Confira se é um PDF, CSV, OFX ou TXT válido e tente de novo.");
+    return;
+  } finally {
+    buffer = null; // bytes do documento descartados: nunca persistidos.
+  }
+  if (!lines.length) {
+    await sendMessage(cfg, chatId, "Não encontrei texto nesse arquivo. Envie outro extrato ou lance os gastos um a um como texto.");
+    return;
+  }
+
+  const maskedText = anonymizeText(lines.join("\n"), identifiers);
+  let rawText = "";
+  try {
+    const r = await callGeminiText(cfg, geminiStatementPrompt(todayBrasilia()), maskedText);
+    rawText = r.text;
+    await logAiUsageFor(cfg, jwt, cfg.geminiModel, r.tokensIn, r.tokensOut);
+  } catch (err) {
+    console.error("Gemini falhou no extrato:", err instanceof Error ? err.message : err);
+    await sendMessage(cfg, chatId, "A IA falhou ao ler esse extrato. Tente novamente.");
+    return;
+  }
+
+  const parsed = parseStatementJson(rawText);
+  if ("error" in parsed) {
+    await sendMessage(cfg, chatId, parsed.error);
+    return;
+  }
+  await saveImportDraft(auth.db, auth.userId, chatId, parsed.transactions);
+  await sendMessage(cfg, chatId, `${formatImportSummary(parsed.transactions)}\n\nImportar tudo?`, [
+    [
+      { text: "✅ Importar tudo", callback_data: "import_confirm" },
+      { text: "❌ Cancelar", callback_data: "import_cancel" },
     ],
   ]);
 }
@@ -540,6 +772,48 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
   const chatId = query.message?.chat.id;
   if (chatId === undefined) return;
   await answerCallbackQuery(cfg, query.id);
+  // Importação de extrato (v1.6): confirmação do lote com dedupe.
+  if (query.data === "import_cancel") {
+    await deleteImportDraft(auth.db, auth.userId, chatId);
+    await sendMessage(cfg, chatId, "Importação cancelada, nada foi salvo.");
+    return;
+  }
+  if (query.data === "import_confirm") {
+    const draft = await takeImportDraft(auth.db, auth.userId, chatId);
+    if (!draft) {
+      await sendMessage(cfg, chatId, "Nada para importar — envie o extrato novamente (a confirmação expira em 30 minutos).");
+      return;
+    }
+    if (auth.household.role !== "owner" && !auth.household.can_add) {
+      await sendMessage(
+        cfg,
+        chatId,
+        "Você só pode consultar esta casa — não pode importar extratos. Peça ao dono para liberar a adição."
+      );
+      return;
+    }
+    const result = await runAudited(
+      "import_transactions",
+      authHeader(jwt),
+      { transactions: draft } as unknown as Record<string, unknown>,
+      {},
+      importTransactions
+    );
+    if (result.status !== 200) {
+      const body = result.json as { error?: string };
+      await sendMessage(cfg, chatId, `Não consegui importar: ${body.error ?? "erro desconhecido"}`);
+      return;
+    }
+    const r = result.json as { imported?: number; duplicates?: number; total?: number };
+    await sendMessage(
+      cfg,
+      chatId,
+      `Importado! ✅\n\n${r.imported ?? 0} lançamento(s) salvo(s)` +
+        ((r.duplicates ?? 0) > 0 ? ` · ${r.duplicates} já existia(m) e foi(ram) ignorado(s) como duplicado(s)` : "") +
+        ` (de ${r.total ?? draft.length} no extrato).`
+    );
+    return;
+  }
   if (query.data === "cancel") {
     // Consome o rascunho pendente, se houver, e confirma o cancelamento.
     await takePendingExpense(auth.db, auth.userId, chatId);
@@ -618,7 +892,7 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
   await sendMessage(
     cfg,
     chatId,
-    "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”.\n" +
+    "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”.\n" +
       "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
       "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
   );
@@ -701,7 +975,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”.\n" +
+        "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT.\n" +
           "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
           "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
       );
@@ -711,7 +985,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal\n• áudio: “recebi 200 de freelance”\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -731,8 +1005,9 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     if (command) return; // outro comando: ignora em silêncio.
 
     // Onboarding ativo (qualquer passo exceto o convite inicial): o
-    // texto responde à pergunta atual e foto/voz não são gastos — pede
-    // para concluir ou cancelar primeiro, sem perder a mensagem.
+    // texto responde à pergunta atual e foto/voz/documento não são
+    // gastos — pede para concluir ou cancelar primeiro, sem perder a
+    // mensagem.
     const obState = await loadOnboarding(auth, chatId);
     if (obState && obState.step !== "welcome") {
       if (msg.text) {
@@ -741,17 +1016,19 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         else await sendMessage(cfg, chatId, effect.text);
         return;
       }
-      if (msg.photo?.length || msg.voice) {
+      if (msg.photo?.length || msg.voice || msg.document) {
         await sendMessage(
           cfg,
           chatId,
-          "Você está no meio da configuração — conclua (ou envie /cancelar) para voltar a registrar gastos por foto ou voz."
+          "Você está no meio da configuração — conclua (ou envie /cancelar) para voltar a registrar gastos por foto, voz ou extrato."
         );
         return;
       }
     }
 
-    if (msg.photo?.length) {
+    if (msg.document) {
+      await handleDocumentInput(cfg, auth, jwt, chatId, msg.document);
+    } else if (msg.photo?.length) {
       const largest = msg.photo[msg.photo.length - 1];
       const image = await downloadTelegramFile(cfg, largest.file_id);
       await handleExpenseInput(cfg, auth, jwt, chatId, { image, text: msg.caption });
