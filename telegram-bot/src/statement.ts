@@ -310,3 +310,55 @@ export function formatImportSummary(transactions: ParsedExpense[]): string {
     lines.join("\n")
   );
 }
+
+/**
+ * Resumo da importação com o que falta (v1.6.3): além do resumo normal,
+ * mostra quantos lançamentos não puderam ser lidos (`discarded`, que
+ * não serão importados) e a seção "Falta informação" com os itens que
+ * precisam de tipo e/ou categoria — numerados como no teclado de
+ * correção (número = posição na lista, começando em 1). Itens sem tipo
+ * aparecem com "?" em vez de "+" ou "-".
+ */
+export function formatImportSummaryDetailed(
+  transactions: ParsedExpense[],
+  discarded: number
+): string {
+  const inTotal = transactions
+    .filter((t) => t.type === "receita" && !t.needsType)
+    .reduce((s, t) => s + t.amount, 0);
+  const outTotal = transactions
+    .filter((t) => t.type === "despesa" && !t.needsType)
+    .reduce((s, t) => s + t.amount, 0);
+  const shown = transactions.slice(0, 15);
+  const lines = shown.map((t) => {
+    const sign = t.needsType ? "?" : t.type === "receita" ? "+" : "-";
+    return `${t.date} ${sign} ${brl.format(t.amount)} — ${t.description} (${t.category})`;
+  });
+  if (transactions.length > shown.length) {
+    lines.push(`… e mais ${transactions.length - shown.length} lançamento(s).`);
+  }
+  let text =
+    `Encontrei ${transactions.length} lançamento(s) no extrato:\n` +
+    `Entradas: ${brl.format(inTotal)} · Saídas: ${brl.format(outTotal)}\n\n` +
+    lines.join("\n");
+  if (discarded > 0) {
+    text +=
+      `\n\n⚠️ ${discarded} lançamento(s) não puderam ser lidos e não serão importados — ` +
+      `lance-os um a um depois, se quiser.`;
+  }
+  const missing = transactions
+    .map((t, i) => ({ t, i }))
+    .filter(({ t }) => t.needsType || t.needsCategory || t.category === "Outros");
+  if (missing.length > 0) {
+    text += `\n\n⚠️ Falta informação:`;
+    for (const { t, i } of missing) {
+      const what = [
+        ...(t.needsType ? ["o tipo"] : []),
+        ...(t.needsCategory || t.category === "Outros" ? ["a categoria"] : []),
+      ].join(" e ");
+      text += `\n${i + 1}. ${t.date} — ${brl.format(t.amount)} ${t.description} (falta ${what})`;
+    }
+    text += `\nToque em cada item abaixo para completar.`;
+  }
+  return text;
+}

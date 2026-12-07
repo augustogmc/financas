@@ -9,6 +9,10 @@ export interface ParsedExpense {
   amount: number;
   category: string;
   date: string; // YYYY-MM-DD
+  /** v1.6.3 (só extrato): a IA não deixou claro o tipo — o usuário define antes de importar. */
+  needsType?: boolean;
+  /** v1.6.3 (só extrato): a categoria ficou "Outros" — o usuário define antes de importar. */
+  needsCategory?: boolean;
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -121,12 +125,22 @@ export function parseAmount(input: string): number | null {
 /**
  * Valida a LISTA de transações devolvida pelo Gemini para um extrato.
  * Aceita objeto {"transactions": [...]} ou string com o JSON embutido.
- * Cada item passa pelas mesmas regras do gasto único (tipo, valor,
- * categoria válida, data válida ou hoje). Limita a 200 lançamentos.
+ * Limita a 200 lançamentos (o resto conta como descartado).
+ *
+ * Diferente do gasto único, o parse aqui é TOLERANTE e nunca esconde
+ * o que não entendeu (v1.6.3):
+ * - item sem valor válido -> descartado (conta em `discarded`);
+ * - item sem tipo claro -> mantido com `needsType` (o usuário define
+ *   [Receita]/[Despesa] antes de importar; o tipo "despesa" é só um
+ *   placeholder de exibição até lá);
+ * - categoria inválida ou "Outros" -> mantido com `needsCategory`
+ *   (o usuário escolhe a categoria antes de importar).
+ * Data ausente/inválida vira hoje, como no gasto único.
+ * Só há `{ error }` quando o JSON em si não dá para ler.
  */
 export function parseStatementJson(
   input: unknown
-): { transactions: ParsedExpense[] } | { error: string } {
+): { transactions: ParsedExpense[]; discarded: number } | { error: string } {
   let obj: unknown = input;
   if (typeof input === "string") {
     const match = input.match(/\{[\s\S]*\}/);
@@ -139,18 +153,48 @@ export function parseStatementJson(
   }
   if (!obj || typeof obj !== "object") return { error: "Resposta da IA inválida." };
   const list = (obj as Record<string, unknown>).transactions;
-  if (!Array.isArray(list) || list.length === 0) {
+  if (!Array.isArray(list)) {
     return { error: "Não encontrei lançamentos nesse extrato." };
   }
   const transactions: ParsedExpense[] = [];
+  let discarded = Math.max(0, list.length - 200);
   for (const item of list.slice(0, 200)) {
-    const parsed = parseExpenseJson(item);
-    if ("expense" in parsed) transactions.push(parsed.expense);
+    const parsed = parseStatementItem(item);
+    if (parsed) transactions.push(parsed);
+    else discarded++;
   }
-  if (!transactions.length) {
-    return { error: "Não consegui extrair nenhum lançamento válido desse extrato." };
-  }
-  return { transactions };
+  return { transactions, discarded };
+}
+
+/**
+ * Parse tolerante de UM item do extrato. Devolve null só quando não
+ * há valor válido — todo o resto vira lançamento com flags de correção.
+ */
+function parseStatementItem(item: unknown): ParsedExpense | null {
+  if (!item || typeof item !== "object") return null;
+  const o = item as Record<string, unknown>;
+  const amount = asNumber(o.amount);
+  if (amount === null || amount <= 0) return null;
+
+  const needsType = o.type !== "receita" && o.type !== "despesa";
+  const type: "receita" | "despesa" = needsType ? "despesa" : (o.type as "receita" | "despesa");
+  const description = typeof o.description === "string" && o.description.trim()
+    ? o.description.trim().slice(0, 200)
+    : type === "receita" ? "Receita" : "Gasto";
+  const rawCategory = typeof o.category === "string" ? o.category.trim() : "";
+  const needsCategory = rawCategory === "Outros" || !isValidCategory(type, rawCategory);
+  const category = needsCategory ? "Outros" : rawCategory;
+  const date = validDate(o.date) ?? todayBrasilia();
+  const expense: ParsedExpense = {
+    type,
+    description,
+    amount: Math.round(amount * 100) / 100,
+    category,
+    date,
+  };
+  if (needsType) expense.needsType = true;
+  if (needsCategory) expense.needsCategory = true;
+  return expense;
 }
 
 /**

@@ -61,8 +61,16 @@ import {
   classifyTextMessage,
   detectDocumentKind,
   extractDocumentLines,
-  formatImportSummary,
+  formatImportSummaryDetailed,
 } from "./statement.js";
+import {
+  applyFix,
+  buildCategoryKeyboard,
+  buildImportKeyboard,
+  buildTypeKeyboard,
+  missingFixes,
+  txNeedsType,
+} from "./importFix.js";
 
 function requiredEnv(name: string): string {
   const value = process.env[name];
@@ -334,6 +342,15 @@ async function handleExpenseInput(
     return;
   }
 
+  // Foto de extrato (v1.6.3): o OCR leu vários lançamentos — desvia
+  // para a importação em vez da extração de gasto único. O desvio vem
+  // ANTES do incremento do uso diário (a importação conta a sua).
+  // Foto de cupom/nota única não casa no detector e segue abaixo.
+  if (parts.image && classifyTextMessage(maskedText) === "statement") {
+    await handleStatementLines(chatId, jwt, maskedText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+    return;
+  }
+
   dailyUsage.increment(today, String(chatId));
   if (callsNeeded === 2) dailyUsage.increment(today, String(chatId));
 
@@ -381,7 +398,66 @@ async function handleExpenseInput(
 // -> resumo com [Importar tudo ✅] [Cancelar]. Nada é salvo antes da
 // confirmação (rascunho em memória). Quem chama já verificou permissão
 // e limites de IA.
-const pendingImports = new Map<number, ParsedExpense[]>();
+const pendingImports = new Map<number, { transactions: ParsedExpense[]; discarded: number }>();
+
+/** Texto + teclado do resumo da importação (v1.6.3). */
+function importSummaryText(transactions: ParsedExpense[], discarded: number): string {
+  const missing = missingFixes(transactions).length;
+  const tail =
+    missing > 0
+      ? `\n\nToque em cada item abaixo para completar o que falta — só importo quando estiver tudo certo.`
+      : `\n\nImportar tudo?`;
+  return formatImportSummaryDetailed(transactions, discarded) + tail;
+}
+
+async function sendImportSummary(chatId: number, transactions: ParsedExpense[], discarded: number): Promise<void> {
+  await bot.sendMessage(chatId, importSummaryText(transactions, discarded), {
+    reply_markup: { inline_keyboard: buildImportKeyboard(transactions) },
+  });
+}
+
+/** Tenta editar a mensagem do resumo no lugar; devolve false quando não
+ * dá (mensagem antiga demais etc.) — o chamador manda uma nova. */
+async function editImportSummary(
+  chatId: number,
+  messageId: number,
+  transactions: ParsedExpense[],
+  discarded: number
+): Promise<boolean> {
+  try {
+    await bot.editMessageText(importSummaryText(transactions, discarded), {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: { inline_keyboard: buildImportKeyboard(transactions) },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Edita a mensagem do resumo para mostrar um teclado de escolha
+ * (categoria/tipo); se a edição falhar, manda uma mensagem nova. */
+async function editOrSendPicker(
+  chatId: number,
+  messageId: number | undefined,
+  text: string,
+  keyboard: { text: string; callback_data: string }[][]
+): Promise<void> {
+  if (messageId !== undefined) {
+    try {
+      await bot.editMessageText(text, {
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: { inline_keyboard: keyboard },
+      });
+      return;
+    } catch {
+      // Mensagem antiga demais para editar — manda uma nova.
+    }
+  }
+  await bot.sendMessage(chatId, text, { reply_markup: { inline_keyboard: keyboard } });
+}
 
 async function handleStatementLines(chatId: number, jwt: string, lines: string[]): Promise<void> {
   const identifiers = await backendGetKnownIdentifiers(jwt);
@@ -416,17 +492,19 @@ async function handleStatementLines(chatId: number, jwt: string, lines: string[]
     await bot.sendMessage(chatId, parsed.error);
     return;
   }
-  pendingImports.set(chatId, parsed.transactions);
-  await bot.sendMessage(chatId, `${formatImportSummary(parsed.transactions)}\n\nImportar tudo?`, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Importar tudo", callback_data: "import_confirm" },
-          { text: "❌ Cancelar", callback_data: "import_cancel" },
-        ],
-      ],
-    },
-  });
+  // Extrato sem nenhum lançamento válido (v1.6.3): pergunta o que foi
+  // enviado em vez do erro seco — e não salva nada.
+  if (parsed.transactions.length === 0) {
+    await bot.sendMessage(
+      chatId,
+      `Não encontrei lançamentos nesse extrato — era um extrato mesmo?` +
+        (parsed.discarded > 0 ? ` Não consegui ler ${parsed.discarded} lançamento(s).` : "") +
+        ` Envie como arquivo PDF, CSV, OFX ou TXT, ou cole o texto do extrato.`
+    );
+    return;
+  }
+  pendingImports.set(chatId, { transactions: parsed.transactions, discarded: parsed.discarded });
+  await sendImportSummary(chatId, parsed.transactions, parsed.discarded);
 }
 
 // PDF, CSV, OFX ou TXT: extração 100% local, texto mascarado, e só então
@@ -548,7 +626,7 @@ bot.onText(/\/start/, async (msg) => {
   }
   await bot.sendMessage(
     msg.chat.id,
-    "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto.\n" +
+    "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
       "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
       "Comandos: /uso — seu uso de IA no mês."
   );
@@ -558,7 +636,7 @@ bot.onText(/\/ajuda/, async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   await bot.sendMessage(
     msg.chat.id,
-    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
+    "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês."
   );
 });
 
@@ -579,11 +657,81 @@ bot.onText(/\/uso/, async (msg) => {
   }
 });
 
+// Correção do que falta na importação (v1.6.3): callbacks "imp_fix:*".
+// O rascunho vive no Map em memória; a mensagem do resumo é EDITADA
+// no lugar (e reenviada se a edição falhar). Nada é importado enquanto
+// faltar informação (guarda no import_confirm).
+async function handleImportFixCallback(
+  chatId: number,
+  query: { data?: string; message?: { message_id: number } }
+): Promise<void> {
+  const messageId = query.message?.message_id;
+  const draft = pendingImports.get(chatId);
+  if (!draft) {
+    await bot.sendMessage(chatId, "Nada para corrigir — envie o extrato novamente.");
+    return;
+  }
+  const parts = (query.data ?? "").split(":");
+  const action = parts[1] ?? "";
+  const index = Number(parts[2]);
+  const { transactions, discarded } = draft;
+
+  if (action === "back") {
+    if (messageId !== undefined) {
+      const ok = await editImportSummary(chatId, messageId, transactions, discarded);
+      if (!ok) await sendImportSummary(chatId, transactions, discarded);
+    } else {
+      await sendImportSummary(chatId, transactions, discarded);
+    }
+    return;
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= transactions.length) return;
+  const tx = transactions[index];
+  const brlFmt = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+  const label = `${tx.date} — ${brlFmt.format(tx.amount)} ${tx.description}`;
+
+  if (action === "cat") {
+    if (txNeedsType(tx)) {
+      await editOrSendPicker(chatId, messageId, `Definir o tipo de:\n${label}\n\nÉ receita ou despesa?`, buildTypeKeyboard(index));
+      return;
+    }
+    await editOrSendPicker(chatId, messageId, `Definir a categoria de:\n${label}\n\nEscolha a categoria:`, buildCategoryKeyboard(index, tx.type));
+    return;
+  }
+  if (action === "type") {
+    await editOrSendPicker(chatId, messageId, `Definir o tipo de:\n${label}\n\nÉ receita ou despesa?`, buildTypeKeyboard(index));
+    return;
+  }
+  if (action === "setcat" || action === "settype") {
+    const value = parts.slice(3).join(":");
+    const fixed =
+      action === "setcat"
+        ? applyFix(transactions, index, { kind: "category", category: value })
+        : value === "receita" || value === "despesa"
+          ? applyFix(transactions, index, { kind: "type", type: value })
+          : null;
+    if (!fixed) return; // escolha inválida: ignora em silêncio.
+    pendingImports.set(chatId, { transactions: fixed, discarded });
+    if (messageId !== undefined) {
+      const ok = await editImportSummary(chatId, messageId, fixed, discarded);
+      if (!ok) await sendImportSummary(chatId, fixed, discarded);
+    } else {
+      await sendImportSummary(chatId, fixed, discarded);
+    }
+    return;
+  }
+}
+
 bot.on("callback_query", async (query) => {
   const chatId = query.message?.chat.id;
   if (chatId === undefined) return;
   await bot.answerCallbackQuery(query.id).catch(() => undefined);
   if (!isAllowed(chatId)) return;
+  // Correção do que falta na importação (v1.6.3).
+  if (query.data?.startsWith("imp_fix:")) {
+    await handleImportFixCallback(chatId, query);
+    return;
+  }
   // Importação de extrato (v1.6).
   if (query.data === "import_cancel") {
     pendingImports.delete(chatId);
@@ -591,20 +739,27 @@ bot.on("callback_query", async (query) => {
     return;
   }
   if (query.data === "import_confirm") {
-    const draft = pendingImports.get(chatId);
-    if (!draft) {
+    // Guarda (v1.6.3): sem importar enquanto faltar tipo/categoria —
+    // protege também botões [Importar tudo] de resumos antigos.
+    const peek = pendingImports.get(chatId);
+    if (!peek) {
       await bot.sendMessage(chatId, "Nada para importar — envie o extrato novamente.");
+      return;
+    }
+    if (missingFixes(peek.transactions).length > 0) {
+      await bot.sendMessage(chatId, `Ainda falta informação em ${missingFixes(peek.transactions).length} lançamento(s) — complete no resumo acima antes de importar.`);
+      await sendImportSummary(chatId, peek.transactions, peek.discarded);
       return;
     }
     pendingImports.delete(chatId);
     try {
       const jwt = await getJwt();
-      const r = await backendImportTransactions(jwt, draft);
+      const r = await backendImportTransactions(jwt, peek.transactions);
       await bot.sendMessage(
         chatId,
         `Importado! ✅\n\n${r.imported ?? 0} lançamento(s) salvo(s)` +
           ((r.duplicates ?? 0) > 0 ? ` · ${r.duplicates} já existia(m) e foi(ram) ignorado(s) como duplicado(s)` : "") +
-          ` (de ${r.total ?? draft.length} no extrato).`
+          ` (de ${r.total ?? peek.transactions.length} no extrato).`
       );
     } catch (err) {
       await bot.sendMessage(chatId, `Não consegui importar: ${err instanceof Error ? err.message : "erro desconhecido"}`);

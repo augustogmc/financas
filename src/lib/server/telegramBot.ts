@@ -63,6 +63,15 @@
  *   telegram-bot/src/statement.ts) e desviadas para o mesmo fluxo de
  *   importação do documento. Texto grande demais vira pedido para
  *   enviar como arquivo.
+ * - Extrato por FOTO (v1.6.3): depois do OCR + máscara, o texto é
+ *   classificado — se for extrato, desvia para a importação; foto de
+ *   cupom/nota única continua no fluxo de gasto único.
+ * - Perguntar o que falta (v1.6.3): o resumo da importação mostra
+ *   quantos lançamentos não puderam ser lidos e a seção "Falta
+ *   informação" — itens sem tipo e/ou com categoria "Outros" ganham
+ *   botões para definir o que falta (callbacks "imp_fix:*"). Só
+ *   importa quando não faltar nada; o rascunho é atualizado por
+ *   delete+reinsert (a tabela não tem política de update).
  * - Retry (v1.6.1): erro transitório do Gemini (503, overloaded,
  *   UNAVAILABLE, 429) ganha UMA tentativa extra no gasto único e no
  *   extrato; 400 e erros de parse não são retentados. Cada tentativa
@@ -111,8 +120,17 @@ import {
   classifyTextMessage,
   detectDocumentKind,
   extractDocumentLines,
-  formatImportSummary,
+  formatImportSummaryDetailed,
 } from "../../../telegram-bot/src/statement.js";
+import {
+  applyFix,
+  buildCategoryKeyboard,
+  buildImportKeyboard,
+  buildTypeKeyboard,
+  missingFixes,
+  txNeedsType,
+  type InlineButton,
+} from "../../../telegram-bot/src/importFix.js";
 import {
   VIEWER_MSG,
   alreadyConfiguredText,
@@ -135,6 +153,7 @@ import {
   deleteImportDraft,
   deleteOnboardingState,
   fetchTelegramLinkByChat,
+  getImportDraft,
   getKnownIdentifiers,
   getOnboardingContext,
   getOnboardingState,
@@ -172,7 +191,7 @@ export interface TelegramMessage {
 export interface TelegramCallbackQuery {
   id: string;
   data?: string;
-  message?: { chat: { id: number } };
+  message?: { message_id: number; chat: { id: number } };
 }
 
 // --- Configuração (leitura preguiçosa; nada é exigido na importação) ------
@@ -525,6 +544,15 @@ async function handleExpenseInput(
     return;
   }
 
+  // Foto de extrato (v1.6.3): o OCR leu vários lançamentos — desvia
+  // para a importação em vez da extração de gasto único. Foto de
+  // cupom/nota única não casa no detector e segue abaixo, como antes.
+  // (O limite de IA já foi verificado acima: a importação usa 1 chamada.)
+  if (parts.image && classifyTextMessage(maskedText) === "statement") {
+    await handleStatementLines(cfg, auth, jwt, chatId, maskedText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+    return;
+  }
+
   let rawText = "";
   let tokensIn = 0;
   let tokensOut = 0;
@@ -559,12 +587,13 @@ async function handleExpenseInput(
   ]);
 }
 
-// --- Extrato (v1.6 documento, v1.6.1 texto colado) ---------------------------
-// O fluxo é o MESMO para documento (PDF, CSV, OFX, TXT) e para extrato
-// colado como texto: linhas -> texto mascarado -> Gemini extrai a LISTA
-// -> resumo com [Importar tudo ✅] [Cancelar]. Nada é salvo antes da
-// confirmação (rascunho em telegram_imports, com dedupe no Confirmar).
-// Quem chama já verificou permissão (can_add) e limites de IA.
+// --- Extrato (v1.6 documento, v1.6.1 texto colado, v1.6.3 foto) ---------
+// O fluxo é o MESMO para documento (PDF, CSV, OFX, TXT), extrato colado
+// como texto e foto de extrato: linhas -> texto mascarado -> Gemini
+// extrai a LISTA -> resumo com o que falta + [Importar tudo ✅] /
+// [Cancelar]. Nada é salvo antes da confirmação (rascunho em
+// telegram_imports, com dedupe no Confirmar). Quem chama já verificou
+// permissão (can_add) e limites de IA.
 async function handleStatementLines(
   cfg: BotConfig,
   auth: Authed,
@@ -597,13 +626,81 @@ async function handleStatementLines(
     await sendMessage(cfg, chatId, parsed.error);
     return;
   }
-  await saveImportDraft(auth.db, auth.userId, chatId, parsed.transactions);
-  await sendMessage(cfg, chatId, `${formatImportSummary(parsed.transactions)}\n\nImportar tudo?`, [
-    [
-      { text: "✅ Importar tudo", callback_data: "import_confirm" },
-      { text: "❌ Cancelar", callback_data: "import_cancel" },
-    ],
-  ]);
+  // Extrato sem nenhum lançamento válido (v1.6.3): pergunta o que foi
+  // enviado em vez do erro seco — e não salva nada.
+  if (parsed.transactions.length === 0) {
+    await sendMessage(
+      cfg,
+      chatId,
+      `Não encontrei lançamentos nesse extrato — era um extrato mesmo?` +
+        (parsed.discarded > 0 ? ` Não consegui ler ${parsed.discarded} lançamento(s).` : "") +
+        ` Envie como arquivo PDF, CSV, OFX ou TXT, ou cole o texto do extrato.`
+    );
+    return;
+  }
+  // Substitui um rascunho pendente, se houver: o upsert precisaria de
+  // política de update (que a tabela não tem de propósito), então
+  // apaga e insere de novo.
+  try {
+    await deleteImportDraft(auth.db, auth.userId, chatId);
+  } catch {
+    // Sem rascunho anterior, nada para apagar — segue normal.
+  }
+  await saveImportDraft(auth.db, auth.userId, chatId, {
+    transactions: parsed.transactions,
+    discarded: parsed.discarded,
+  });
+  await sendImportSummary(cfg, chatId, parsed.transactions, parsed.discarded);
+}
+
+/** Texto + teclado do resumo da importação (v1.6.3). */
+function importSummaryText(transactions: ParsedExpense[], discarded: number): string {
+  const missing = missingFixes(transactions).length;
+  const tail =
+    missing > 0
+      ? `\n\nToque em cada item abaixo para completar o que falta — só importo quando estiver tudo certo.`
+      : `\n\nImportar tudo?`;
+  return formatImportSummaryDetailed(transactions, discarded) + tail;
+}
+
+function importSummaryKeyboard(transactions: ParsedExpense[]): InlineButton[][] {
+  return buildImportKeyboard(transactions);
+}
+
+async function sendImportSummary(
+  cfg: BotConfig,
+  chatId: number,
+  transactions: ParsedExpense[],
+  discarded: number
+): Promise<void> {
+  await sendMessage(cfg, chatId, importSummaryText(transactions, discarded), importSummaryKeyboard(transactions));
+}
+
+/** Tenta editar a mensagem do resumo no lugar (correção imp_fix:);
+ * devolve false quando não dá (mensagem antiga demais etc.) — o
+ * chamador manda uma mensagem nova nesse caso. */
+async function editImportSummary(
+  cfg: BotConfig,
+  chatId: number,
+  messageId: number,
+  transactions: ParsedExpense[],
+  discarded: number
+): Promise<boolean> {
+  try {
+    await telegramApi(cfg, "editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text: importSummaryText(transactions, discarded),
+      reply_markup: {
+        inline_keyboard: importSummaryKeyboard(transactions).map((row) =>
+          row.map((b) => ({ text: b.text, callback_data: b.callback_data }))
+        ),
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // PDF, CSV, OFX ou TXT: texto extraído 100% localmente e descartado em
@@ -834,10 +931,124 @@ async function handleCancelCommand(cfg: BotConfig, auth: Authed, chatId: number)
   await sendMessage(cfg, chatId, "Configuração cancelada, nada foi salvo. Envie /configurar quando quiser recomeçar.");
 }
 
+// --- Correção do que falta na importação (v1.6.3) ------------------------
+// Callbacks "imp_fix:*": perguntar tipo/categoria de um lançamento do
+// rascunho e aplicar a escolha. O rascunho é atualizado por
+// delete+reinsert (a tabela não tem política de update de propósito).
+// A mensagem do resumo é EDITADA no lugar; se a edição falhar, manda
+// uma mensagem nova. Nada é importado enquanto faltar informação.
+async function handleImportFixCallback(
+  cfg: BotConfig,
+  auth: Authed,
+  chatId: number,
+  query: TelegramCallbackQuery
+): Promise<void> {
+  const messageId = query.message?.message_id;
+  const draft = await getImportDraft(auth.db, auth.userId, chatId);
+  if (!draft) {
+    await sendMessage(cfg, chatId, "Nada para corrigir — envie o extrato novamente (a confirmação expira em 30 minutos).");
+    return;
+  }
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(cfg, chatId, "Você só pode consultar esta casa — não pode importar extratos. Peça ao dono para liberar a adição.");
+    return;
+  }
+  const parts = (query.data ?? "").split(":");
+  const action = parts[1] ?? "";
+  const index = Number(parts[2]);
+  const { transactions, discarded } = draft;
+
+  // Voltar ao resumo.
+  if (action === "back") {
+    if (messageId !== undefined) {
+      const ok = await editImportSummary(cfg, chatId, messageId, transactions, discarded);
+      if (!ok) await sendImportSummary(cfg, chatId, transactions, discarded);
+    } else {
+      await sendImportSummary(cfg, chatId, transactions, discarded);
+    }
+    return;
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= transactions.length) return;
+  const tx = transactions[index];
+  const brlFmt = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+  const label = `${tx.date} — ${brlFmt.format(tx.amount)} ${tx.description}`;
+
+  // Perguntar a categoria (se ainda falta o tipo, pede o tipo primeiro).
+  if (action === "cat") {
+    if (txNeedsType(tx)) {
+      await editOrSendPicker(cfg, chatId, messageId, `Definir o tipo de:\n${label}\n\nÉ receita ou despesa?`, buildTypeKeyboard(index));
+      return;
+    }
+    await editOrSendPicker(cfg, chatId, messageId, `Definir a categoria de:\n${label}\n\nEscolha a categoria:`, buildCategoryKeyboard(index, tx.type));
+    return;
+  }
+  // Perguntar o tipo.
+  if (action === "type") {
+    await editOrSendPicker(cfg, chatId, messageId, `Definir o tipo de:\n${label}\n\nÉ receita ou despesa?`, buildTypeKeyboard(index));
+    return;
+  }
+  // Aplicar a escolha e voltar ao resumo atualizado.
+  if (action === "setcat" || action === "settype") {
+    const value = parts.slice(3).join(":");
+    const fixed =
+      action === "setcat"
+        ? applyFix(transactions, index, { kind: "category", category: value })
+        : value === "receita" || value === "despesa"
+          ? applyFix(transactions, index, { kind: "type", type: value })
+          : null;
+    if (!fixed) return; // escolha inválida: ignora em silêncio.
+    try {
+      await deleteImportDraft(auth.db, auth.userId, chatId);
+    } catch {
+      // Sem rascunho anterior, nada para apagar — segue normal.
+    }
+    await saveImportDraft(auth.db, auth.userId, chatId, { transactions: fixed, discarded });
+    if (messageId !== undefined) {
+      const ok = await editImportSummary(cfg, chatId, messageId, fixed, discarded);
+      if (!ok) await sendImportSummary(cfg, chatId, fixed, discarded);
+    } else {
+      await sendImportSummary(cfg, chatId, fixed, discarded);
+    }
+    return;
+  }
+}
+
+/** Edita a mensagem do resumo para mostrar um teclado de escolha
+ * (categoria/tipo); se a edição falhar, manda uma mensagem nova. */
+async function editOrSendPicker(
+  cfg: BotConfig,
+  chatId: number,
+  messageId: number | undefined,
+  text: string,
+  keyboard: InlineButton[][]
+): Promise<void> {
+  if (messageId !== undefined) {
+    try {
+      await telegramApi(cfg, "editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        reply_markup: {
+          inline_keyboard: keyboard.map((row) => row.map((b) => ({ text: b.text, callback_data: b.callback_data }))),
+        },
+      });
+      return;
+    } catch {
+      // Mensagem antiga demais para editar — manda uma nova.
+    }
+  }
+  await sendMessage(cfg, chatId, text, keyboard);
+}
+
 async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: TelegramCallbackQuery): Promise<void> {
   const chatId = query.message?.chat.id;
   if (chatId === undefined) return;
   await answerCallbackQuery(cfg, query.id);
+  // Correção do que falta na importação (v1.6.3).
+  if (query.data?.startsWith("imp_fix:")) {
+    await handleImportFixCallback(cfg, auth, chatId, query);
+    return;
+  }
   // Importação de extrato (v1.6): confirmação do lote com dedupe.
   if (query.data === "import_cancel") {
     await deleteImportDraft(auth.db, auth.userId, chatId);
@@ -845,9 +1056,21 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     return;
   }
   if (query.data === "import_confirm") {
-    const draft = await takeImportDraft(auth.db, auth.userId, chatId);
-    if (!draft) {
+    // Guarda (v1.6.3): sem importar enquanto faltar tipo/categoria —
+    // protege também botões [Importar tudo] de resumos antigos.
+    const peek = await getImportDraft(auth.db, auth.userId, chatId);
+    if (!peek) {
       await sendMessage(cfg, chatId, "Nada para importar — envie o extrato novamente (a confirmação expira em 30 minutos).");
+      return;
+    }
+    const missing = missingFixes(peek.transactions);
+    if (missing.length > 0) {
+      await sendMessage(
+        cfg,
+        chatId,
+        `Ainda falta informação em ${missing.length} lançamento(s) — complete no resumo acima antes de importar.`
+      );
+      await sendImportSummary(cfg, chatId, peek.transactions, peek.discarded);
       return;
     }
     if (auth.household.role !== "owner" && !auth.household.can_add) {
@@ -858,10 +1081,15 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
       );
       return;
     }
+    const draft = await takeImportDraft(auth.db, auth.userId, chatId);
+    if (!draft) {
+      await sendMessage(cfg, chatId, "Nada para importar — envie o extrato novamente (a confirmação expira em 30 minutos).");
+      return;
+    }
     const result = await runAudited(
       "import_transactions",
       authHeader(jwt),
-      { transactions: draft } as unknown as Record<string, unknown>,
+      { transactions: draft.transactions } as unknown as Record<string, unknown>,
       {},
       importTransactions
     );
@@ -876,7 +1104,7 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
       chatId,
       `Importado! ✅\n\n${r.imported ?? 0} lançamento(s) salvo(s)` +
         ((r.duplicates ?? 0) > 0 ? ` · ${r.duplicates} já existia(m) e foi(ram) ignorado(s) como duplicado(s)` : "") +
-        ` (de ${r.total ?? draft.length} no extrato).`
+        ` (de ${r.total ?? draft.transactions.length} no extrato).`
     );
     return;
   }
@@ -1041,7 +1269,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto.\n" +
+        "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
           "Eu mostro o que entendi e só salvo depois que você confirmar.\n\n" +
           "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
       );
@@ -1051,7 +1279,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nSempre confirmo antes de salvar. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }

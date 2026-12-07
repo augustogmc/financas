@@ -8,6 +8,7 @@ import {
   dedupeCandidates,
   detectDocumentKind,
   formatImportSummary,
+  formatImportSummaryDetailed,
   looksLikeStatement,
   normalizeDate,
   ofxToLines,
@@ -78,11 +79,35 @@ test("parseStatementJson valida a lista e descarta itens inválidos", () => {
   assert.ok("transactions" in r);
   assert.equal(r.transactions.length, 2);
   assert.equal(r.transactions[0].description, "Mercado");
+  assert.equal(r.discarded, 1);
 });
 
-test("parseStatementJson sem lançamentos devolve erro legível", () => {
+test("parseStatementJson sem lançamentos devolve lista vazia (não erro)", () => {
   const r = parseStatementJson({ transactions: [] });
-  assert.ok("error" in r);
+  assert.ok("transactions" in r);
+  assert.equal(r.transactions.length, 0);
+  assert.equal(r.discarded, 0);
+});
+
+test("parseStatementJson marca o que falta: tipo e categoria", () => {
+  const r = parseStatementJson({
+    transactions: [
+      { description: "Pix sem tipo", amount: 99, category: "Mercado", date: "2026-12-06" },
+      { type: "despesa", description: "Sem categoria", amount: 20, category: "QualquerCoisa", date: "2026-12-06" },
+      { type: "despesa", description: "Outros explícito", amount: 10, category: "Outros", date: "2026-12-06" },
+      { type: "despesa", description: "Ok", amount: 30, category: "Transporte", date: "2026-12-06" },
+    ],
+  });
+  assert.ok("transactions" in r);
+  assert.equal(r.transactions.length, 4);
+  assert.equal(r.discarded, 0);
+  assert.equal(r.transactions[0].needsType, true);
+  assert.equal(r.transactions[0].needsCategory, undefined);
+  assert.equal(r.transactions[1].needsCategory, true);
+  assert.equal(r.transactions[1].category, "Outros");
+  assert.equal(r.transactions[2].needsCategory, true);
+  assert.equal(r.transactions[3].needsCategory, undefined);
+  assert.equal(r.transactions[3].needsType, undefined);
 });
 
 test("dedupeCandidates separa novos de duplicados", () => {
@@ -160,4 +185,45 @@ test("looksLikeStatement recusa listas sem data ou sem valor", () => {
 test("classifyTextMessage roteia extrato e gasto único", () => {
   assert.equal(classifyTextMessage(PASTED_STATEMENT), "statement");
   assert.equal(classifyTextMessage("gastei 45 no mercado"), "expense");
+});
+
+// --- Foto de extrato (v1.6.3) -------------------------------------------------
+// O OCR devolve o texto da foto sem a estrutura CSV: linhas soltas com
+// data + valor + descrição. A classificação é a mesma do texto colado.
+const PHOTO_STATEMENT_OCR = [
+  "EXTRATO CONTA CORRENTE",
+  "04/12/2026 -300,00 Transferência enviada Pix",
+  "04/12/2026 -233,73 Pagamento energia",
+  "05/12/2026 60,00 Transferência recebida",
+].join("\n");
+
+const RECEIPT_OCR = [
+  "MERCADO EXEMPLO",
+  "Arroz 5kg 22,90",
+  "Feijão 1kg 8,50",
+  "TOTAL R$ 45,90",
+  "05/12/2026",
+].join("\n");
+
+test("classifyTextMessage: foto de extrato (texto do OCR) vai para importação", () => {
+  assert.equal(classifyTextMessage(PHOTO_STATEMENT_OCR), "statement");
+});
+
+test("classifyTextMessage: foto de cupom (texto do OCR) continua gasto único", () => {
+  assert.equal(classifyTextMessage(RECEIPT_OCR), "expense");
+});
+
+// --- Resumo detalhado (v1.6.3) ------------------------------------------------
+test("formatImportSummaryDetailed mostra descartados e falta de informação", () => {
+  const tx = [
+    { type: "despesa" as const, description: "Mercado", amount: 45.9, category: "Mercado", date: "2026-12-06" },
+    { type: "despesa" as const, description: "Pix sem tipo", amount: 99, category: "Mercado", date: "2026-12-06", needsType: true },
+    { type: "despesa" as const, description: "Sem categoria", amount: 20, category: "Outros", date: "2026-12-06", needsCategory: true },
+  ];
+  const s = formatImportSummaryDetailed(tx, 2).replace(/ /g, " ");
+  assert.ok(s.includes("3 lançamento(s)"));
+  assert.ok(s.includes("2 lançamento(s) não puderam ser lidos"));
+  assert.ok(s.includes("Falta informação"));
+  assert.ok(s.includes("falta o tipo"));
+  assert.ok(s.includes("falta a categoria"));
 });

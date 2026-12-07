@@ -286,7 +286,7 @@ Teste de saúde (não precisa de auth):
 
 ```bash
 curl https://financas-xi-beryl.vercel.app/api/health
-# {"ok":true,"service":"financas-backend","version":"1.6.2","audit":"audit_logs","aiUsage":"ai_usage"}
+# {"ok":true,"service":"financas-backend","version":"1.6.3","audit":"audit_logs","aiUsage":"ai_usage"}
 ```
 
 ### Bot do Telegram (webhook `POST /api/telegram/webhook`)
@@ -404,7 +404,7 @@ O MCP aponta para o back-end pela variável `BACKEND_URL`: na Vercel, a
 URL pública do app (`https://financas-xi-beryl.vercel.app`, sem barra no
 final); local, `http://localhost:3002`.
 
-## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1)
+## 4. Bot do Telegram e custo de IA por usuário (v1.2, webhook na v1.3, vínculo por chat na v1.4, onboarding na v1.5, anonimização e extrato na v1.6, extrato colado e retry na v1.6.1, extrato por foto e pergunta do que falta na v1.6.3)
 
 O bot entende gastos por texto, foto ou voz com o Gemini, mostra o que
 entendeu e só salva depois da confirmação nos botões inline. Ele chama
@@ -502,6 +502,17 @@ Nada do que identifica o usuário vai para a IA. O fluxo é:
   `gemini-3.5-flash-lite` (testado com a chave do projeto), e a variável
   `GEMINI_MODEL` na Vercel precisa ter o mesmo valor — o padrão do
   código não vale enquanto a variável existir com o modelo antigo.
+- **Extrato por foto + pergunta do que falta (v1.6.3):** depois do OCR
+  e da máscara, o texto da foto é classificado — se for extrato, desvia
+  para a importação; foto de cupom/nota única continua no fluxo de
+  gasto único. O resumo da importação mostra quantos lançamentos não
+  puderam ser lidos e a seção "Falta informação": itens sem tipo e/ou
+  com categoria "Outros" ganham botões para definir o que falta
+  (callbacks `imp_fix:*`, rascunho atualizado por delete+reinsert —
+  sem migração, a tabela não tem política de update). Só importa quando
+  não faltar nada (o import_confirm verifica de novo, o que protege
+  botões de resumos antigos). Extrato sem nenhum lançamento válido
+  vira pergunta ("era um extrato mesmo?") em vez de erro seco.
 
 **Nada é armazenado além da informação extraída:** nenhum byte de
 imagem, áudio ou documento é persistido — nada em Supabase Storage,

@@ -75,7 +75,7 @@ import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js"
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 
-export const BACKEND_VERSION = "1.6.2";
+export const BACKEND_VERSION = "1.6.3";
 
 export class HttpError extends Error {
   status: number;
@@ -629,6 +629,9 @@ export interface PendingExpense {
   amount: number;
   category: string;
   date: string;
+  /** v1.6.3 (só extrato): falta definir o tipo / a categoria antes de importar. */
+  needsType?: boolean;
+  needsCategory?: boolean;
 }
 
 export async function savePendingExpense(
@@ -695,24 +698,66 @@ export async function getKnownIdentifiers(auth: Authed): Promise<string[]> {
 // em `transactions` antes do Confirmar.
 export const IMPORT_EXPIRY_MINUTES = 30;
 
+/** Rascunho da importação (v1.6.3): a lista + quantos lançamentos não
+ * puderam ser lidos (só informados no resumo, nunca importados). A
+ * coluna `transactions` guarda o objeto inteiro; rascunhos antigos
+ * (só o array) são lidos como discarded 0. */
+export interface ImportDraft {
+  transactions: PendingExpense[];
+  discarded: number;
+}
+
+function normalizeImportDraft(raw: unknown): ImportDraft | null {
+  if (Array.isArray(raw)) return { transactions: raw as PendingExpense[], discarded: 0 };
+  if (raw && typeof raw === "object") {
+    const o = raw as { transactions?: unknown; discarded?: unknown };
+    if (Array.isArray(o.transactions)) {
+      return {
+        transactions: o.transactions as PendingExpense[],
+        discarded: typeof o.discarded === "number" ? o.discarded : 0,
+      };
+    }
+  }
+  return null;
+}
+
 export async function saveImportDraft(
   db: SupabaseClient,
   userId: string,
   chatId: number,
-  transactions: PendingExpense[]
+  draft: ImportDraft
 ): Promise<void> {
   const { error } = await db.from("telegram_imports").upsert(
-    { user_id: userId, chat_id: chatId, transactions },
+    { user_id: userId, chat_id: chatId, transactions: draft },
     { onConflict: "user_id,chat_id" }
   );
   if (error) throw new Error(error.message);
+}
+
+/** Lê o rascunho SEM apagar (para a correção imp_fix: e o guarda do
+ * import_confirm). null quando não há rascunho ou ele expirou. */
+export async function getImportDraft(
+  db: SupabaseClient,
+  userId: string,
+  chatId: number
+): Promise<ImportDraft | null> {
+  const { data, error } = await db
+    .from("telegram_imports")
+    .select("transactions,created_at")
+    .eq("user_id", userId)
+    .eq("chat_id", chatId)
+    .single();
+  if (error || !data) return null;
+  const createdAt = new Date((data as { created_at: string }).created_at).getTime();
+  if (Date.now() - createdAt > IMPORT_EXPIRY_MINUTES * 60_000) return null;
+  return normalizeImportDraft((data as { transactions: unknown }).transactions);
 }
 
 export async function takeImportDraft(
   db: SupabaseClient,
   userId: string,
   chatId: number
-): Promise<PendingExpense[] | null> {
+): Promise<ImportDraft | null> {
   const { data, error } = await db
     .from("telegram_imports")
     .select("transactions,created_at")
@@ -724,8 +769,7 @@ export async function takeImportDraft(
   const expired = Date.now() - createdAt > IMPORT_EXPIRY_MINUTES * 60_000;
   await db.from("telegram_imports").delete().eq("user_id", userId).eq("chat_id", chatId);
   if (expired) return null;
-  const list = (data as { transactions: unknown }).transactions;
-  return Array.isArray(list) ? (list as PendingExpense[]) : null;
+  return normalizeImportDraft((data as { transactions: unknown }).transactions);
 }
 
 export async function deleteImportDraft(
@@ -761,6 +805,22 @@ export const importTransactionsSchema = z.object({
  */
 export const importTransactions: Handler = async (auth, body) => {
   requireHouseholdWrite(auth);
+  // Defesa em profundidade (v1.6.3): o guarda do import_confirm já
+  // bloqueia itens sem tipo/categoria, mas o handler não importa um
+  // lote com pendências mesmo que chamado direto pela rota.
+  const rawList = (body as { transactions?: unknown })?.transactions;
+  if (
+    Array.isArray(rawList) &&
+    rawList.some(
+      (t) =>
+        !!t &&
+        typeof t === "object" &&
+        ((t as { needsType?: unknown }).needsType === true ||
+          (t as { needsCategory?: unknown }).needsCategory === true)
+    )
+  ) {
+    throw httpError(400, "Ainda falta informação em alguns lançamentos (tipo ou categoria).");
+  }
   const input = importTransactionsSchema.parse(body ?? {});
   const dates = input.transactions.map((t) => t.date);
   const minDate = dates.reduce((a, b) => (a < b ? a : b));
