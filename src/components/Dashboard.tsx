@@ -666,13 +666,15 @@ export default function Dashboard({ email }: { email: string }) {
             <h2>Planos de parcelamento</h2>
             {installmentPlans.length === 0 ? <p className="muted">Nenhum parcelamento ainda. Cadastre o primeiro acima — ou mande no bot: “comprei geladeira 1200 em 12x”.</p> : installmentPlans.map((p) => {
               const next = p.progress.nextDate ? p.progress.nextDate.split("-").reverse().join("/") : null;
-              const line = p.progress.nextDate
-                ? `parcela ${p.progress.current} de ${p.progress.total} · próxima ${brl(Number(p.progress.nextAmount ?? 0))} em ${next}`
-                : `parcela ${p.progress.current} de ${p.progress.total} · concluído`;
+              const line = !p.is_active
+                ? `parcela ${p.progress.current} de ${p.progress.total} · encerrado`
+                : p.progress.nextDate
+                  ? `parcela ${p.progress.current} de ${p.progress.total} · próxima ${brl(Number(p.progress.nextAmount ?? 0))} em ${next}`
+                  : `parcela ${p.progress.current} de ${p.progress.total} · concluído`;
               return (
                 <div key={p.id} style={{ margin: "12px 0" }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
-                    <span><strong>{p.description}</strong> — {p.installments_total}x de {brl(Number(p.installment_amount))} (total {brl(Number(p.total_amount))}) · {p.category} · {line}{!p.is_active ? " · encerrado" : ""}</span>
+                    <span><strong>{p.description}</strong> — {p.installments_total}x de {brl(Number(p.installment_amount))} (total {brl(Number(p.total_amount))}) · {p.category} · {line}</span>
                     {canWrite && p.is_active && deleteButton("installment_plan", p.id, "Excluir plano", () => void deleteInstallmentPlan(p.id))}
                   </div>
                 </div>

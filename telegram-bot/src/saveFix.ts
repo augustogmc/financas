@@ -120,8 +120,9 @@ export function savedMessageText(expense: ParsedExpense): string {
  * no app (editar/excluir as parcelas ou o plano).
  */
 export function savedPlanMessageText(expense: ParsedExpense, installmentsTotal: number, totalAmount: number): string {
+  const firstDate = expense.date.split("-").reverse().join("/");
   return (
-    `Salvei ✅ — ${expense.description} · ${installmentsTotal}x de ${formatBRL(expense.amount)} (total ${formatBRL(totalAmount)}) · ${expense.category} · 1ª parcela ${expense.date}\n\n` +
+    `Salvei ✅ — ${expense.description} · ${installmentsTotal}x de ${formatBRL(expense.amount)} (total ${formatBRL(totalAmount)}) · ${expense.category} · 1ª parcela ${firstDate}\n\n` +
     `Se não era para salvar, toque em Desfazer (vale por 30 minutos) — apaga o plano inteiro. Para corrigir, edite no app, na aba Parcelas.`
   );
 }
