@@ -11,6 +11,7 @@
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
 import { formatBRL, todayBrasilia } from "./parse.js";
 import { essentialsPaceLine } from "./radar.js";
+import { computeSafeToSpend } from "./safeToSpend.js";
 
 /** Minúsculas, sem acento, sem pontuação, espaços colapsados. */
 export function normalizeText(text: string): string {
@@ -98,6 +99,7 @@ export type MonthQuery =
   | { kind: "month_spent" }
   | { kind: "month_income" }
   | { kind: "month_balance" }
+  | { kind: "safe_to_spend" }
   | { kind: "category_spent"; category: string };
 
 /** Apelidos que o usuário usa ao perguntar por categoria — ex.:
@@ -134,6 +136,10 @@ export function detectQuery(text: string): MonthQuery | null {
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
+  // v1.15.0: "quanto posso gastar" — antes das outras, porque "gastar"
+  // não casa com os verbos de gasto ("gastei/gasto") das demais.
+  if (/posso gastar|quanto posso gastar/.test(n)) return { kind: "safe_to_spend" };
+
   const mentionsSpent = /(gastei|gasto|gastos|torrei)/.test(n);
   const mentionsMonth = /mes/.test(n);
   const mentionsAmount = /(quanto|total)/.test(n);
@@ -161,6 +167,9 @@ export interface MonthTotals {
   byCategory: { category: string; total: number }[];
   /** Orçamentos do mês (getMonthData já devolve; opcional para testes antigos). */
   budgets?: { category: string; monthly_limit: number; spent: number }[];
+  /** v1.15.0: renda mensal do usuário e contas fixas não pagas no mês. */
+  monthlyIncome?: number | null;
+  unpaidFixed?: number;
 }
 
 const MONTH_NAMES = [
@@ -217,6 +226,20 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       const total = totals.byCategory.find((c) => c.category === query.category)?.total ?? 0;
       if (total <= 0) return `Você ainda não gastou nada com ${query.category} em ${name}.`;
       return `Em ${name} você gastou ${formatBRL(total)} com ${query.category}.`;
+    }
+    case "safe_to_spend": {
+      const income = totals.monthlyIncome ?? null;
+      const unpaid = totals.unpaidFixed ?? 0;
+      const r = computeSafeToSpend({ income, spentMonth: totals.totalDespesas, unpaidFixed: unpaid }, todayIso);
+      if (!r.hasIncome) {
+        return "Você ainda não me disse sua renda mensal. Use /configurar ou informe na aba Conta do app, que eu calculo quanto você pode gastar.";
+      }
+      const detail = `Renda ${formatBRL(income as number)} − já gasto ${formatBRL(totals.totalDespesas)} − contas a pagar ${formatBRL(unpaid)}.`;
+      if (r.safeMonth < 0) {
+        return `O mês já está comprometido em ${formatBRL(-r.safeMonth)} — não sobra nada para gastar até o fim do mês.\n${detail}`;
+      }
+      const dayWord = r.daysLeft === 1 ? "hoje, último dia do mês" : `por dia nos próximos ${r.daysLeft} dias`;
+      return `Você pode gastar ${formatBRL(r.safeDay)} ${dayWord}.\nNo mês ainda sobram ${formatBRL(r.safeMonth)}.\n${detail}`;
     }
   }
 }

@@ -96,6 +96,37 @@ test("pergunta de saldo", () => {
   assert.deepEqual(detectQuery("meu saldo"), { kind: "month_balance" });
 });
 
+test("quanto posso gastar vira consulta de safe-to-spend (v1.15.0)", () => {
+  assert.deepEqual(detectQuery("quanto posso gastar?"), { kind: "safe_to_spend" });
+  assert.deepEqual(detectQuery("quanto posso gastar hoje?"), { kind: "safe_to_spend" });
+  assert.deepEqual(detectQuery("quanto posso gastar esse mês?"), { kind: "safe_to_spend" });
+  assert.deepEqual(detectQuery("posso gastar?"), { kind: "safe_to_spend" });
+  // Com valor vira gasto, não pergunta.
+  assert.equal(detectQuery("posso gastar 50?"), null);
+});
+
+test("resposta do quanto posso gastar com renda e contas a pagar", () => {
+  const totals: MonthTotals = { ...TOTALS, monthlyIncome: 5000, unpaidFixed: 500 };
+  const answer = formatQueryAnswer({ kind: "safe_to_spend" }, "2026-12", totals, "2026-12-08");
+  // 5000 − 1234,56 − 500 = 3265,44 no mês; 24 dias restantes.
+  assert.match(answer, /Você pode gastar /);
+  assert.match(answer, /No mês ainda sobram /);
+  assert.match(answer, /Renda /);
+  assert.match(answer, /contas a pagar /);
+});
+
+test("quanto posso gastar sem renda pede para configurar", () => {
+  const answer = formatQueryAnswer({ kind: "safe_to_spend" }, "2026-12", TOTALS, "2026-12-08");
+  assert.match(answer, /ainda não me disse sua renda mensal/);
+  assert.match(answer, /\/configurar/);
+});
+
+test("quanto posso gastar com mês comprometido mostra o estouro", () => {
+  const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 2000, byCategory: [], monthlyIncome: 1000, unpaidFixed: 500 };
+  const answer = formatQueryAnswer({ kind: "safe_to_spend" }, "2026-12", totals, "2026-12-08");
+  assert.match(answer, /mês já está comprometido em /);
+});
+
 test("pergunta de gasto por categoria", () => {
   assert.deepEqual(detectQuery("quanto gastei com mercado esse mês?"), {
     kind: "category_spent",

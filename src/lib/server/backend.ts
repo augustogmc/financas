@@ -85,7 +85,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.14.0";
+export const BACKEND_VERSION = "1.15.0";
 
 export class HttpError extends Error {
   status: number;
@@ -420,14 +420,21 @@ export const getMonthData: Handler = async (auth, body) => {
   const { start, end } = monthRange(m);
   const { db, household } = auth;
   const hid = household.id;
-  const [tx, bd, gl, all] = await Promise.all([
+  const [tx, bd, gl, all, prof, fb] = await Promise.all([
     db.from("transactions").select("*").eq("household_id", hid).gte("date", start).lte("date", end).order("date", { ascending: false }),
     db.from("budgets").select("*").eq("household_id", hid).eq("month", m),
     db.from("goals").select("*").eq("household_id", hid).order("created_at"),
     db.from("transactions").select("type,amount,date").eq("household_id", hid).lte("date", end),
+    // v1.15.0: renda mensal do usuário atuante + contas fixas não pagas no mês.
+    db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
+    db.from("fixed_bills").select("amount,last_paid_month").eq("household_id", hid).eq("is_active", true),
   ]);
   const err = tx.error ?? bd.error ?? gl.error ?? all.error;
   if (err) throw new Error(err.message);
+  const monthlyIncome = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
+  const unpaidFixed = ((fb.data ?? []) as { amount: number; last_paid_month: string | null }[])
+    .filter((b) => b.last_paid_month !== m)
+    .reduce((s, b) => s + Number(b.amount), 0);
   const rows = (tx.data ?? []) as { type: string; amount: number; category: string }[];
   const receitas = rows.filter((t) => t.type === "receita").reduce((s, t) => s + Number(t.amount), 0);
   const despesas = rows.filter((t) => t.type === "despesa").reduce((s, t) => s + Number(t.amount), 0);
@@ -455,6 +462,8 @@ export const getMonthData: Handler = async (auth, body) => {
       byCategory: [...byCategory.entries()].map(([category, total]) => ({ category, total })),
       budgets,
       goals: gl.data ?? [],
+      monthlyIncome,
+      unpaidFixed,
     },
   };
 };

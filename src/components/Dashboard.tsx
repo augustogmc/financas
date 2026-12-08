@@ -28,6 +28,11 @@ export default function Dashboard({ email }: { email: string }) {
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
   const [fixedBills, setFixedBills] = useState<FixedBill[]>([]);
+
+  // Renda mensal (v1.15.0): por usuário; alimenta o "quanto posso gastar".
+  const [monthlyIncome, setMonthlyIncome] = useState<number | null>(null);
+  const [incomeInput, setIncomeInput] = useState("");
+  const [incomeMsg, setIncomeMsg] = useState("");
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -82,8 +87,7 @@ export default function Dashboard({ email }: { email: string }) {
   const [pendingPay, setPendingPay] = useState<string | null>(null);
 
   // Parcelas (v1.13.0)
-  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
-  const [ipDesc, setIpDesc] = useState("");
+  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);  const [ipDesc, setIpDesc] = useState("");
   const [ipTotal, setIpTotal] = useState("");
   const [ipCount, setIpCount] = useState("12");
   const [ipStartDate, setIpStartDate] = useState(todayISO());
@@ -118,12 +122,15 @@ export default function Dashboard({ email }: { email: string }) {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes] = await Promise.all([
+    const { data: sess } = await supabase.auth.getSession();
+    const uid = sess.session?.user.id ?? "";
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
       supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
       apiFetch("/api/installments"),
+      supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -133,6 +140,9 @@ export default function Dashboard({ email }: { email: string }) {
       setGoals((gl ?? []) as Goal[]);
       setFixedBills((fb ?? []) as FixedBill[]);
       setInstallmentPlans(Array.isArray(ipRes.json) ? (ipRes.json as InstallmentPlan[]) : []);
+      const inc = (pf as { monthly_income: number | null } | null)?.monthly_income ?? null;
+      setMonthlyIncome(inc);
+      setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
     }
     setLoading(false);
   }, [month]);
@@ -416,6 +426,18 @@ export default function Dashboard({ email }: { email: string }) {
     else { setIpMsg("Plano excluído — as parcelas futuras foram apagadas; as já vencidas ficam."); await load(); }
   }
 
+  // Renda mensal (v1.15.0): alimenta o "quanto posso gastar" no Resumo e
+  // no bot. Só quem pode escrever na casa altera a própria renda.
+  async function saveIncome(e: React.FormEvent) {
+    e.preventDefault();
+    setIncomeMsg("");
+    const value = Number(incomeInput.replace(",", "."));
+    if (!(value > 0)) { setIncomeMsg("Informe uma renda maior que zero."); return; }
+    const res = await apiFetch("/api/profile/income", { method: "POST", body: JSON.stringify({ monthly_income: value }) });
+    if (res.status !== 200) setIncomeMsg(String(res.json.error ?? "Não consegui salvar a renda."));
+    else { setMonthlyIncome(value); setIncomeMsg("Renda salva."); await load(); }
+  }
+
   async function signOut() {
     await supabase.auth.signOut();
     router.push("/login");
@@ -473,6 +495,32 @@ export default function Dashboard({ email }: { email: string }) {
             <div className="card stat"><span className="muted">Essenciais</span><b className="neg">{brl(totalEssenciais)}</b></div>
             <div className="card stat"><span className="muted">Não essenciais</span><b className="neg">{brl(totalNaoEssenciais)}</b></div>
             <div className="card stat"><span className="muted">Saldo acumulado</span><b>{brl(saldoAcumulado)}</b></div>
+          </div>
+          <div className="card">
+            <h2>Quanto posso gastar</h2>
+            {(() => {
+              const unpaid = fixedBills.filter((b) => b.is_active && b.last_paid_month !== month).reduce((s, b) => s + Number(b.amount), 0);
+              if (monthlyIncome === null) {
+                return <p className="muted">Informe sua renda mensal na aba Conta para eu calcular quanto você pode gastar por dia até o fim do mês.</p>;
+              }
+              const lastDay = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate();
+              const today = Number(todayISO().slice(8, 10));
+              const daysLeft = month === todayISO().slice(0, 7) ? Math.max(1, lastDay - today + 1) : lastDay;
+              const safeMonth = monthlyIncome - totalDespesas - unpaid;
+              const safeDay = safeMonth / daysLeft;
+              return (
+                <>
+                  <p style={{ fontSize: 20, margin: "4px 0" }}>
+                    {safeMonth < 0 ? (
+                      <>O mês já está comprometido em <strong className="neg">{brl(-safeMonth)}</strong></>
+                    ) : (
+                      <><strong>{brl(safeDay)}</strong> por dia · <strong>{brl(safeMonth)}</strong> no mês</>
+                    )}
+                  </p>
+                  <p className="muted">Renda {brl(monthlyIncome)} − já gasto {brl(totalDespesas)} − contas a pagar {brl(unpaid)} · {daysLeft} {daysLeft === 1 ? "dia restante" : "dias restantes"} no mês.</p>
+                </>
+              );
+            })()}
           </div>
           <div className="card">
             <h2>Despesas por categoria</h2>
@@ -782,6 +830,22 @@ export default function Dashboard({ email }: { email: string }) {
             <div style={{ marginTop: 12 }}><button type="submit">Trocar senha</button></div>
           </form>
         </div>
+
+        {canWrite && (
+        <div className="card">
+          <h2>Renda mensal</h2>
+          <p className="muted">
+            Sua renda mensal alimenta o “Quanto posso gastar” no Resumo e no
+            bot. É só sua — cada pessoa da casa tem a própria.
+          </p>
+          <form onSubmit={saveIncome}>
+            <label>Renda mensal (R$)</label>
+            <input inputMode="decimal" required placeholder="0,00" value={incomeInput} onChange={(e) => setIncomeInput(e.target.value)} />
+            <div style={{ marginTop: 12 }}><button type="submit">Salvar renda</button></div>
+          </form>
+          {incomeMsg && <p>{incomeMsg}</p>}
+        </div>
+        )}
 
         <div className="card">
           <h2>Vincular Telegram</h2>
