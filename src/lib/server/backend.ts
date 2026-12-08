@@ -90,7 +90,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.17.0";
+export const BACKEND_VERSION = "1.17.1";
 
 export class HttpError extends Error {
   status: number;
@@ -491,10 +491,16 @@ export const getProjection: Handler = async (auth) => {
   const err = tx.error ?? fb.error;
   if (err) throw new Error(err.message);
   const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null }[];
-  const currentBalance = rows.reduce(
-    (s, t) => s + (t.type === "receita" ? Number(t.amount) : -Number(t.amount)),
-    0
-  );
+  // Saldo atual = só até hoje. As parcelas futuras já existem como
+  // transações no banco (o plano cria as N de uma vez) e são subtraídas
+  // explicitamente por futureInstallmentsTotal — somá-las aqui contaria
+  // duas vezes (bug achado na revisão da v1.17.0 antes da validação).
+  const currentBalance = rows
+    .filter((t) => t.date <= today)
+    .reduce(
+      (s, t) => s + (t.type === "receita" ? Number(t.amount) : -Number(t.amount)),
+      0
+    );
   const bills = (fb.data ?? []) as { name: string; amount: number; is_active: boolean }[];
   const fixedBillNames = new Set(bills.map((b) => normalizeName(b.name)));
   const fixedBillsMonthly = bills.filter((b) => b.is_active).reduce((s, b) => s + Number(b.amount), 0);
