@@ -75,9 +75,15 @@ import {
   type RadarBudget,
   type RadarTransaction,
 } from "./radar.js";
+import {
+  billsToRemind,
+  formatBillsList,
+  type FixedBill,
+} from "./fixedBills.js";
 import { DailyUsageStore } from "./usage.js";
 import { estimateCostUsd } from "./pricing.js";
 import {
+  formatBRL,
   geminiPrompt,
   geminiStatementPrompt,
   geminiTranscribePrompt,
@@ -269,6 +275,41 @@ async function backendDeleteTransaction(jwt: string, id: string): Promise<void> 
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `DELETE /api/transactions/${id} falhou (${res.status}).`);
   }
+}
+
+/** GET /api/fixed-bills (v1.12.0 — contas fixas). */
+async function backendListFixedBills(jwt: string): Promise<FixedBill[]> {
+  const res = await fetch(`${BACKEND_URL}/api/fixed-bills`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `GET /api/fixed-bills falhou (${res.status}).`);
+  }
+  const body = (await res.json()) as FixedBill[];
+  return Array.isArray(body) ? body : [];
+}
+
+/** POST /api/fixed-bills/:id/pay (v1.12.0 — marcar como paga). */
+async function backendPayFixedBill(jwt: string, id: string): Promise<{ name: string; amount: number }> {
+  const res = await fetch(`${BACKEND_URL}/api/fixed-bills/${id}/pay`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  const body = (await res.json().catch(() => ({}))) as { error?: string; bill?: { name: string; amount: number } };
+  if (!res.ok) throw new Error(body.error ?? `POST /api/fixed-bills/${id}/pay falhou (${res.status}).`);
+  return { name: body.bill?.name ?? "", amount: Number(body.bill?.amount ?? 0) };
+}
+
+/** POST /api/fixed-bills/remind (v1.12.0 — testar lembrete). */
+async function backendRemindFixedBills(jwt: string): Promise<number> {
+  const res = await fetch(`${BACKEND_URL}/api/fixed-bills/remind`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  const body = (await res.json().catch(() => ({}))) as { error?: string; bills?: number };
+  if (!res.ok) throw new Error(body.error ?? `POST /api/fixed-bills/remind falhou (${res.status}).`);
+  return Number(body.bills ?? 0);
 }
 
 async function backendImportTransactions(jwt: string, transactions: ParsedExpense[]) {
@@ -792,6 +833,21 @@ bot.onText(/\/uso/, async (msg) => {
   }
 });
 
+bot.onText(/\/contas/, async (msg) => {
+  if (!isAllowed(msg.chat.id)) return;
+  try {
+    const jwt = await getJwt();
+    const bills = await backendListFixedBills(jwt);
+    const today = todayBrasilia();
+    const due = billsToRemind(bills, today);
+    const keyboard = due.map((b) => [{ text: `Pagar ${b.name} (${formatBRL(Number(b.amount))})`, callback_data: `fb:pay:${b.id}` }]);
+    if (bills.length > 0) keyboard.push([{ text: "🔔 Testar lembrete", callback_data: "fb:remind" }]);
+    await bot.sendMessage(msg.chat.id, formatBillsList(bills, today), keyboard.length > 0 ? { reply_markup: { inline_keyboard: keyboard } } : undefined);
+  } catch (err) {
+    await bot.sendMessage(msg.chat.id, err instanceof Error ? err.message : "Erro ao listar as contas fixas.");
+  }
+});
+
 bot.onText(/\/cancelar/, async (msg) => {
   if (!isAllowed(msg.chat.id)) return;
   const state = getSavedState(msg.chat.id);
@@ -921,6 +977,30 @@ bot.on("callback_query", async (query) => {
   if (query.data?.startsWith(SAVE_FIX_PREFIX)) {
     await handleSaveFixCallback(chatId, query);
     return;
+  }
+  // Contas fixas (v1.12.0): pagar e testar lembrete.
+  if (query.data?.startsWith("fb:")) {
+    if (query.data === "fb:remind") {
+      try {
+        const jwt = await getJwt();
+        const bills = await backendRemindFixedBills(jwt);
+        await bot.sendMessage(chatId, bills > 0 ? "Lembrete enviado 👍" : "Nenhuma conta vencendo nos próximos 3 dias.");
+      } catch (err) {
+        await bot.sendMessage(chatId, err instanceof Error ? err.message : "Erro ao enviar o lembrete.");
+      }
+      return;
+    }
+    if (query.data.startsWith("fb:pay:")) {
+      const id = query.data.slice("fb:pay:".length);
+      try {
+        const jwt = await getJwt();
+        const paid = await backendPayFixedBill(jwt, id);
+        await bot.sendMessage(chatId, `Pago ✅ — ${paid.name} ${formatBRL(paid.amount)} registrado como despesa em ${todayBrasilia().slice(0, 7)}.`);
+      } catch (err) {
+        await bot.sendMessage(chatId, err instanceof Error ? err.message : "Erro ao registrar o pagamento.");
+      }
+      return;
+    }
   }
   // Botões do fluxo antigo (pré-v1.8.0): a confirmação não existe mais.
   if (query.data === "confirm" || query.data === "cancel") {

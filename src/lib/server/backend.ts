@@ -75,9 +75,11 @@ import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js"
 import { isValidCategory } from "../../../telegram-bot/src/categories.js";
 import { isSaveStateExpired, normalizeSaveState, type ExpenseSaveState } from "../../../telegram-bot/src/saveFix.js";
 import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
+import { todayBrasilia } from "../../../telegram-bot/src/parse.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
+import { runFixedBillReminders } from "./fixedBillReminders.js";
 
-export const BACKEND_VERSION = "1.11.0";
+export const BACKEND_VERSION = "1.12.0";
 
 export class HttpError extends Error {
   status: number;
@@ -118,7 +120,7 @@ export function requireNoServiceRole(): void {
   }
 }
 
-function anonClient(): SupabaseClient {
+export function anonClient(): SupabaseClient {
   return createClient(supabaseUrl(), supabaseAnonKey(), {
     auth: { persistSession: false, autoRefreshToken: false },
   });
@@ -286,6 +288,21 @@ export const setBudgetSchema = z.object({
   monthly_limit: z.number().positive(),
   month: z.string().regex(MONTH_RE).optional(),
 });
+export const createFixedBillSchema = z.object({
+  name: z.string().min(1).max(100),
+  amount: z.number().positive(),
+  due_day: z.number().int().min(1).max(31),
+  category: z.string().min(1),
+});
+export const updateFixedBillSchema = z
+  .object({
+    name: z.string().min(1).max(100).optional(),
+    amount: z.number().positive().optional(),
+    due_day: z.number().int().min(1).max(31).optional(),
+    category: z.string().min(1).optional(),
+    is_active: z.boolean().optional(),
+  })
+  .refine((o) => Object.keys(o).length > 0, { message: "Nada para atualizar." });
 export const addGoalSchema = z.object({
   title: z.string().min(1),
   target_amount: z.number().positive(),
@@ -363,6 +380,7 @@ export async function runAudited(
 }
 
 function toolEntity(tool: string): string {
+  if (tool.includes("fixed_bill")) return "fixed_bill";
   if (tool.includes("transaction")) return "transaction";
   if (tool.includes("budget")) return "budget";
   if (tool.includes("goal")) return "goal";
@@ -512,6 +530,114 @@ export const deleteBudget: Handler = async (auth, _body, params) => {
   if (error) throw new Error(error.message);
   if (!count) throw httpError(404, "Orçamento não encontrado ou não pertence a esta casa.");
   return { entityType: "budget", entityId: id, result: { deleted: id } };
+};
+
+// --- Contas fixas (v1.12.0) ------------------------------------------------
+export const listFixedBills: Handler = async (auth) => {
+  const { data, error } = await auth.db
+    .from("fixed_bills")
+    .select("*")
+    .eq("household_id", auth.household.id)
+    .order("due_day", { ascending: true });
+  if (error) throw new Error(error.message);
+  return { entityType: "fixed_bill", entityId: null, result: data ?? [] };
+};
+
+export const createFixedBill: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
+  const input = createFixedBillSchema.parse(body ?? {});
+  if (!isValidCategory("despesa", input.category)) throw httpError(400, "Categoria inválida para despesa.");
+  const { data, error } = await auth.db
+    .from("fixed_bills")
+    .insert({ user_id: auth.userId, household_id: auth.household.id, ...input })
+    .select()
+    .single();
+  if (error) throw new Error(error.message);
+  return { entityType: "fixed_bill", entityId: (data as { id: string }).id, result: data };
+};
+
+export const updateFixedBill: Handler = async (auth, body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const patch = updateFixedBillSchema.parse(body ?? {});
+  if (patch.category !== undefined && !isValidCategory("despesa", patch.category)) {
+    throw httpError(400, "Categoria inválida para despesa.");
+  }
+  const { data, error } = await auth.db
+    .from("fixed_bills")
+    .update(patch)
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .select()
+    .single();
+  if (error) throw new Error(error.message);
+  if (!data) throw httpError(404, "Conta fixa não encontrada ou não pertence a esta casa.");
+  return { entityType: "fixed_bill", entityId: id, result: data };
+};
+
+export const deleteFixedBill: Handler = async (auth, _body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const { error, count } = await auth.db
+    .from("fixed_bills")
+    .delete({ count: "exact" })
+    .eq("id", id)
+    .eq("household_id", auth.household.id);
+  if (error) throw new Error(error.message);
+  if (!count) throw httpError(404, "Conta fixa não encontrada ou não pertence a esta casa.");
+  return { entityType: "fixed_bill", entityId: id, result: { deleted: id } };
+};
+
+/** Marca a conta como paga: cria o lançamento de despesa (data = hoje,
+ * Brasília) e preenche last_paid_month. Uma vez por mês. */
+export const markFixedBillPaid: Handler = async (auth, _body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const today = todayBrasilia();
+  const month = today.slice(0, 7);
+  const { data: bill, error: e1 } = await auth.db
+    .from("fixed_bills")
+    .select("*")
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .single();
+  if (e1 || !bill) throw httpError(404, "Conta fixa não encontrada ou não pertence a esta casa.");
+  const b = bill as { name: string; amount: number; category: string; is_active: boolean; last_paid_month: string | null };
+  if (!b.is_active) throw httpError(400, "Conta fixa desativada.");
+  if (b.last_paid_month === month) throw httpError(400, "Essa conta já foi paga neste mês.");
+  const { data: tx, error: e2 } = await auth.db
+    .from("transactions")
+    .insert({
+      user_id: auth.userId,
+      household_id: auth.household.id,
+      type: "despesa",
+      description: b.name,
+      amount: b.amount,
+      category: b.category,
+      date: today,
+    })
+    .select()
+    .single();
+  if (e2) throw new Error(e2.message);
+  const { error: e3 } = await auth.db
+    .from("fixed_bills")
+    .update({ last_paid_month: month })
+    .eq("id", id)
+    .eq("household_id", auth.household.id);
+  if (e3) throw new Error(e3.message);
+  return {
+    entityType: "fixed_bill",
+    entityId: id,
+    result: { bill: { ...(bill as Record<string, unknown>), last_paid_month: month }, transaction: tx },
+  };
+};
+
+/** Envia agora o lembrete de contas fixas da própria casa (botão "Testar
+ * lembrete" no app e no bot). Qualquer membro pode disparar; o lembrete
+ * só lista as contas da casa dele. */
+export const remindFixedBills: Handler = async (auth) => {
+  const result = await runFixedBillReminders(auth.db, auth.household.id);
+  return { entityType: "fixed_bill", entityId: null, result };
 };
 
 export const addGoal: Handler = async (auth, body) => {

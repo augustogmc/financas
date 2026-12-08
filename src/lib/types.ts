@@ -33,6 +33,19 @@ export interface Goal {
   created_at: string;
 }
 
+export interface FixedBill {
+  id: string;
+  user_id: string;
+  household_id: string;
+  name: string;
+  amount: number;
+  due_day: number;
+  category: string;
+  is_active: boolean;
+  last_paid_month: string | null;
+  created_at: string;
+}
+
 export interface Household {
   id: string;
   name: string;

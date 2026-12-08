@@ -129,6 +129,7 @@ import {
   geminiPrompt,
   geminiStatementPrompt,
   geminiTranscribePrompt,
+  formatBRL,
   parseExpenseJson,
   parseStatementJson,
   todayBrasilia,
@@ -183,6 +184,11 @@ import {
   type RadarBudget,
   type RadarTransaction,
 } from "../../../telegram-bot/src/radar.js";
+import {
+  billsToRemind,
+  formatBillsList,
+  type FixedBill,
+} from "../../../telegram-bot/src/fixedBills.js";
 import { refreshJwtWithLock } from "../../../telegram-bot/src/refreshLock.js";
 import {
   VIEWER_MSG,
@@ -218,9 +224,12 @@ import {
   getOnboardingContext,
   getOnboardingState,
   importTransactions,
+  listFixedBills,
   logAiUsage,
+  markFixedBillPaid,
   monthAiUsageTotals,
   releaseTelegramRefreshLock,
+  remindFixedBills,
   runAudited,
   saveExpenseState,
   saveImportDraft,
@@ -1249,6 +1258,11 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     await handleSaveFixCallback(cfg, auth, jwt, chatId, query);
     return;
   }
+  // Contas fixas (v1.12.0): pagar e testar lembrete.
+  if (query.data?.startsWith("fb:")) {
+    await handleFixedBillCallback(cfg, auth, chatId, query);
+    return;
+  }
   // Importação de extrato (v1.6): confirmação do lote com dedupe.
   if (query.data === "import_cancel") {
     await deleteImportDraft(auth.db, auth.userId, chatId);
@@ -1328,6 +1342,63 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
 }
 
 // --- Corrigir/desfazer o gasto salvo (v1.8.0) ---------------------------
+// Contas fixas (v1.12.0): /contas lista as contas com [Pagar] nas que
+// vencem; fb:pay registra o pagamento (cria a despesa, auditado);
+// fb:remind manda o lembrete na hora para a própria casa.
+async function handleFixedBillsCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
+  const { result } = await listFixedBills(auth, {}, {});
+  const bills = (result ?? []) as FixedBill[];
+  const today = todayBrasilia();
+  const due = billsToRemind(bills, today);
+  const keyboard: { text: string; callback_data: string }[][] = due.map((b) => [
+    { text: `Pagar ${b.name} (${formatBRL(Number(b.amount))})`, callback_data: `fb:pay:${b.id}` },
+  ]);
+  if (bills.length > 0) keyboard.push([{ text: "🔔 Testar lembrete", callback_data: "fb:remind" }]);
+  await sendMessage(cfg, chatId, formatBillsList(bills, today), keyboard.length > 0 ? keyboard : undefined);
+}
+
+async function handleFixedBillCallback(
+  cfg: BotConfig,
+  auth: Authed,
+  chatId: number,
+  query: TelegramCallbackQuery
+): Promise<void> {
+  const data = query.data ?? "";
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode pagar contas fixas. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+  if (data === "fb:remind") {
+    const { result } = await remindFixedBills(auth, {}, {});
+    const bills = Number((result as { bills?: number }).bills ?? 0);
+    await sendMessage(
+      cfg,
+      chatId,
+      bills > 0 ? "Lembrete enviado 👍" : "Nenhuma conta vencendo nos próximos 3 dias."
+    );
+    return;
+  }
+  if (data.startsWith("fb:pay:")) {
+    const id = data.slice("fb:pay:".length);
+    try {
+      const { result } = await markFixedBillPaid(auth, {}, { id });
+      const r = result as { bill: { name: string; amount: number } };
+      await sendMessage(
+        cfg,
+        chatId,
+        `Pago ✅ — ${r.bill.name} ${formatBRL(Number(r.bill.amount))} registrado como despesa em ${todayBrasilia().slice(0, 7)}.`
+      );
+    } catch (err) {
+      await sendMessage(cfg, chatId, err instanceof Error ? err.message : "Ops, algo deu errado por aqui.");
+    }
+    return;
+  }
+}
+
 // Callbacks "sv:*": o gasto já foi salvo; o estado vive em
 // telegram_pending por 30 minutos. [Desfazer] apaga a transação
 // (auditado como delete_transaction); [Corrigir] abre o menu de campos
@@ -1549,7 +1620,7 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
     cfg,
     chatId,
     "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”. Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas sobre o mês, como “quanto gastei esse mês?”.\n\n" +
-      "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
+      "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence."
   );
   // Oferece o onboarding (v1.5) na primeira vez que vincula — só para
   // quem pode adicionar; quem só consulta recebe a recusa ao tentar
@@ -1635,7 +1706,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         chatId,
         "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
           "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
-          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta."
+          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence."
       );
       return;
     }
@@ -1643,7 +1714,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -1658,6 +1729,10 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     }
     if (command === "/cancelar") {
       await handleCancelCommand(cfg, auth, chatId);
+      return;
+    }
+    if (command === "/contas") {
+      await handleFixedBillsCommand(cfg, auth, chatId);
       return;
     }
     if (command) return; // outro comando: ignora em silêncio.

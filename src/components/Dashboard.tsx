@@ -4,9 +4,9 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
-import type { AuditLog, Budget, Goal, Household, HouseholdMember, Transaction, TransactionType } from "@/lib/types";
+import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, Transaction, TransactionType } from "@/lib/types";
 
-type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa";
+type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas";
 
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -27,6 +27,7 @@ export default function Dashboard({ email }: { email: string }) {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
+  const [fixedBills, setFixedBills] = useState<FixedBill[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -71,13 +72,21 @@ export default function Dashboard({ email }: { email: string }) {
   const [gTarget, setGTarget] = useState("");
   const [gDeadline, setGDeadline] = useState("");
 
+  // Contas fixas (v1.12.0)
+  const [fbName, setFbName] = useState("");
+  const [fbAmount, setFbAmount] = useState("");
+  const [fbDueDay, setFbDueDay] = useState("10");
+  const [fbCategory, setFbCategory] = useState("Moradia");
+  const [fbMsg, setFbMsg] = useState("");
+  const [pendingPay, setPendingPay] = useState<string | null>(null);
+
   // Confirmação inline de exclusão em dois passos (v1.7.2 — sem
   // window.confirm, que navegadores automatizados dispensam sozinhos e
   // nunca deixam a exclusão se concluir): o primeiro clique arma a
   // confirmação da linha; o segundo executa. Nada é excluído com um
   // clique só. Um único estado armado por vez: armar outra linha
   // desarma a anterior.
-  type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member"; id: string };
+  type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member" | "fixed_bill"; id: string };
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void) {
     const armed = pendingDelete?.kind === kind && pendingDelete?.id === id;
@@ -99,17 +108,19 @@ export default function Dashboard({ email }: { email: string }) {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
+      supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
     ]);
-    const err = e1 ?? e2 ?? e3;
+    const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
     else {
       setTransactions((tx ?? []) as Transaction[]);
       setBudgets((bd ?? []) as Budget[]);
       setGoals((gl ?? []) as Goal[]);
+      setFixedBills((fb ?? []) as FixedBill[]);
     }
     setLoading(false);
   }, [month]);
@@ -295,6 +306,63 @@ export default function Dashboard({ email }: { email: string }) {
     if (error) setError(error.message); else await load();
   }
 
+  // Contas fixas (v1.12.0): escrita passa pelo back-end (auditada);
+  // a leitura é direta do Supabase, como orçamentos e metas.
+  function fixedBillStatus(b: FixedBill): string {
+    const today = todayISO();
+    const thisMonth = today.slice(0, 7);
+    if (b.last_paid_month === thisMonth) return "Paga neste mês ✓";
+    const [y, m] = thisMonth.split("-").map(Number);
+    const lastDay = new Date(y, m, 0).getDate();
+    const due = new Date(y, m - 1, Math.min(b.due_day, lastDay));
+    const now = new Date(today + "T00:00:00");
+    const diff = Math.round((due.getTime() - now.getTime()) / 86_400_000);
+    if (diff === 0) return "Vence hoje";
+    if (diff > 0) return `Vence em ${diff} dia${diff === 1 ? "" : "s"}`;
+    return `Vencida há ${-diff} dia${diff === -1 ? "" : "s"}`;
+  }
+
+  async function addFixedBill(e: React.FormEvent) {
+    e.preventDefault();
+    setFbMsg("");
+    const amount = Number(fbAmount.replace(",", "."));
+    const dueDay = Number(fbDueDay);
+    if (!fbName.trim() || !(amount > 0) || !(dueDay >= 1 && dueDay <= 31)) {
+      setFbMsg("Informe nome, valor maior que zero e dia do vencimento (1–31).");
+      return;
+    }
+    const res = await apiFetch("/api/fixed-bills", {
+      method: "POST",
+      body: JSON.stringify({ name: fbName.trim(), amount, due_day: dueDay, category: fbCategory }),
+    });
+    if (res.status !== 200) setFbMsg(String(res.json.error ?? "Não consegui salvar a conta fixa."));
+    else { setFbName(""); setFbAmount(""); setFbMsg("Conta fixa salva."); await load(); }
+  }
+
+  async function deleteFixedBill(id: string) {
+    setFbMsg("");
+    const res = await apiFetch(`/api/fixed-bills/${id}`, { method: "DELETE" });
+    if (res.status !== 200) setFbMsg(String(res.json.error ?? "Não consegui excluir a conta fixa."));
+    else await load();
+  }
+
+  async function payFixedBill(id: string) {
+    setFbMsg("");
+    const res = await apiFetch(`/api/fixed-bills/${id}/pay`, { method: "POST" });
+    if (res.status !== 200) setFbMsg(String(res.json.error ?? "Não consegui registrar o pagamento."));
+    else { setFbMsg("Pagamento registrado como lançamento de despesa."); await load(); }
+  }
+
+  async function testFixedBillReminder() {
+    setFbMsg("");
+    const res = await apiFetch("/api/fixed-bills/remind", { method: "POST" });
+    if (res.status !== 200) setFbMsg(String(res.json.error ?? "Não consegui enviar o lembrete."));
+    else {
+      const bills = Number(res.json.bills ?? 0);
+      setFbMsg(bills > 0 ? `Lembrete enviado no Telegram (${bills} conta${bills === 1 ? "" : "s"} vencendo).` : "Nenhuma conta vencendo nos próximos 3 dias — nada enviado.");
+    }
+  }
+
   async function signOut() {
     await supabase.auth.signOut();
     router.push("/login");
@@ -330,9 +398,9 @@ export default function Dashboard({ email }: { email: string }) {
       </div>
 
       <nav className="tabs">
-        {(["resumo", "lancamentos", "orcamentos", "metas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
+        {(["resumo", "lancamentos", "orcamentos", "metas", "contas-fixas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
+            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "contas-fixas" ? "Contas fixas" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
           </button>
         ))}
       </nav>
@@ -484,6 +552,57 @@ export default function Dashboard({ email }: { email: string }) {
               </div>
             );
           })}
+        </>
+      )}
+
+      {tab === "contas-fixas" && (
+        <>
+          {canWrite && (
+          <div className="card">
+            <h2>Nova conta fixa</h2>
+            <form onSubmit={addFixedBill}>
+              <div className="grid">
+                <div><label>Nome</label><input required value={fbName} onChange={(e) => setFbName(e.target.value)} placeholder="Ex.: Aluguel" /></div>
+                <div><label>Valor (R$)</label><input inputMode="decimal" required placeholder="0,00" value={fbAmount} onChange={(e) => setFbAmount(e.target.value)} /></div>
+                <div><label>Dia do vencimento</label><input inputMode="numeric" required placeholder="10" value={fbDueDay} onChange={(e) => setFbDueDay(e.target.value.replace(/\D/g, "").slice(0, 2))} /></div>
+                <div><label>Categoria</label><select value={fbCategory} onChange={(e) => setFbCategory(e.target.value)}>{DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
+              </div>
+              <div style={{ marginTop: 12 }}><button type="submit">Salvar conta fixa</button></div>
+            </form>
+            <p className="muted">Todo dia de manhã o bot avisa no Telegram as contas que vencem nos próximos 3 dias ou já venceram e ainda não foram pagas no mês.</p>
+            {fbMsg && <p>{fbMsg}</p>}
+          </div>
+          )}
+          <div className="card">
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <h2>Contas fixas</h2>
+              {canWrite && <button className="ghost" onClick={() => void testFixedBillReminder()}>Testar lembrete</button>}
+            </div>
+            {fixedBills.length === 0 ? <p className="muted">Nenhuma conta fixa ainda. Cadastre a primeira acima.</p> : fixedBills.map((b) => {
+              const paid = b.last_paid_month === todayISO().slice(0, 7);
+              const armed = pendingPay === b.id;
+              return (
+                <div key={b.id} style={{ margin: "12px 0" }}>
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span><strong>{b.name}</strong> — {brl(Number(b.amount))} · {b.category} · dia {b.due_day} — {fixedBillStatus(b)}</span>
+                    {canWrite && (
+                      <span className="row">
+                        {!paid && (armed ? (
+                          <span className="row">
+                            <button onClick={() => { setPendingPay(null); void payFixedBill(b.id); }}>Confirmar pagamento?</button>
+                            <button className="ghost" onClick={() => setPendingPay(null)}>Cancelar</button>
+                          </span>
+                        ) : (
+                          <button onClick={() => setPendingPay(b.id)}>Marcar como paga</button>
+                        ))}
+                        {deleteButton("fixed_bill", b.id, "Excluir", () => void deleteFixedBill(b.id))}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </>
       )}
 
