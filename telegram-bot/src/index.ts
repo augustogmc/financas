@@ -59,6 +59,7 @@ import {
   buildFixCategoryKeyboard,
   buildFixFieldKeyboard,
   buildSavedKeyboard,
+  buildSavedKeyboardWithKeep,
   fieldPrompt,
   isCategoryForExpense,
   isSaveStateExpired,
@@ -68,6 +69,12 @@ import {
   type ExpenseSaveState,
   type FixPatch,
 } from "./saveFix.js";
+import {
+  appendRadarLines,
+  radarSaveAlerts,
+  type RadarBudget,
+  type RadarTransaction,
+} from "./radar.js";
 import { DailyUsageStore } from "./usage.js";
 import { estimateCostUsd } from "./pricing.js";
 import {
@@ -175,18 +182,26 @@ async function backendGetAiUsage(jwt: string, month: string) {
 }
 
 /** Totais do mês (v1.7): POST /api/month-data devolve o `result` do getMonthData. */
-async function backendMonthData(jwt: string, month: string): Promise<MonthTotals> {
+async function backendMonthData(
+  jwt: string,
+  month: string
+): Promise<MonthTotals & { transactions: RadarTransaction[] }> {
   const res = await fetch(`${BACKEND_URL}/api/month-data`, {
     method: "POST",
     headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
     body: JSON.stringify({ month }),
   });
   if (!res.ok) throw new Error(`POST /api/month-data falhou (${res.status}).`);
-  const body = (await res.json()) as MonthTotals;
+  const body = (await res.json()) as MonthTotals & {
+    transactions?: RadarTransaction[];
+    budgets?: RadarBudget[];
+  };
   return {
     totalReceitas: Number(body.totalReceitas ?? 0),
     totalDespesas: Number(body.totalDespesas ?? 0),
     byCategory: Array.isArray(body.byCategory) ? body.byCategory : [],
+    budgets: Array.isArray(body.budgets) ? body.budgets : [],
+    transactions: Array.isArray(body.transactions) ? body.transactions : [],
   };
 }
 
@@ -490,8 +505,25 @@ async function handleExpenseInput(
     expense: parsed.expense,
     createdAtMs: Date.now(),
   });
-  await bot.sendMessage(chatId, savedMessageText(parsed.expense), {
-    reply_markup: { inline_keyboard: buildSavedKeyboard() },
+  // v1.11a (radar): mesmos alertas do webhook; se a consulta falhar,
+  // manda a mensagem simples sem quebrar o salvamento.
+  let radarText = savedMessageText(parsed.expense);
+  let radarKeyboard = buildSavedKeyboard();
+  try {
+    const monthData = await backendMonthData(jwt, todayBrasilia().slice(0, 7));
+    const alerts = radarSaveAlerts(
+      parsed.expense,
+      { transactions: monthData.transactions, byCategory: monthData.byCategory, budgets: monthData.budgets ?? [] },
+      saved.id,
+      todayBrasilia()
+    );
+    radarText = appendRadarLines(radarText, alerts.lines);
+    if (alerts.duplicate) radarKeyboard = buildSavedKeyboardWithKeep();
+  } catch (err) {
+    console.error("Radar falhou (seguindo sem alertas):", err instanceof Error ? err.message : err);
+  }
+  await bot.sendMessage(chatId, radarText, {
+    reply_markup: { inline_keyboard: radarKeyboard },
   });
 }
 
@@ -917,6 +949,13 @@ async function handleSaveFixCallback(
   const state = getSavedState(chatId);
   if (!state) {
     await bot.sendMessage(chatId, "O prazo para corrigir ou desfazer passou (30 minutos) — dá para editar ou excluir o lançamento pelo app.");
+    return;
+  }
+
+  // Manter (v1.11a): confirma que o gasto duplicado suspeito é válido.
+  // Não mexe no estado: Corrigir/Desfazer continuam valendo 30 minutos.
+  if (data === `${SAVE_FIX_PREFIX}keep`) {
+    await bot.sendMessage(chatId, "Beleza, mantive o lançamento 👍");
     return;
   }
 

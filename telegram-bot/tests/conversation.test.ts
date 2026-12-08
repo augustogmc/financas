@@ -142,6 +142,29 @@ test("resposta de gasto do mês com as 3 maiores categorias", () => {
   assert.match(a, /Essenciais R\$\s1\.000,00 · Não essenciais R\$\s234,56/);
 });
 
+test("resposta de gasto do mês inclui o ritmo de essenciais quando há orçamento (v1.11a)", () => {
+  // Essenciais gastos: 500 + 300 + 200 = 1000; teto de essenciais: 600 + 800 = 1400.
+  // Dia 08/31: esperado ~361 — 1000 está acima, então a linha aparece.
+  const withBudgets: MonthTotals = {
+    ...TOTALS,
+    budgets: [
+      { category: "Alimentação", monthly_limit: 600, spent: 500 },
+      { category: "Moradia", monthly_limit: 800, spent: 200 },
+    ],
+  };
+  const a = formatQueryAnswer({ kind: "month_spent" }, "2026-12", withBudgets, "2026-12-08");
+  assert.match(a, /Ritmo: essenciais já somam R\$\s1\.000,00/);
+  // Sem orçamentos, ou dentro do ritmo, não há linha de ritmo.
+  assert.doesNotMatch(formatQueryAnswer({ kind: "month_spent" }, "2026-12", TOTALS, "2026-12-08"), /Ritmo:/);
+  const within: MonthTotals = {
+    totalReceitas: 0,
+    totalDespesas: 20,
+    byCategory: [{ category: "Alimentação", total: 20 }],
+    budgets: [{ category: "Alimentação", monthly_limit: 600, spent: 20 }],
+  };
+  assert.doesNotMatch(formatQueryAnswer({ kind: "month_spent" }, "2026-12", within, "2026-12-08"), /Ritmo:/);
+});
+
 test("essencial / não essencial por categoria (v1.10.0)", () => {
   for (const c of ["Moradia", "Alimentação", "Saúde", "Transporte", "Educação", "Impostos e taxas", "Dívidas e financiamentos"]) {
     assert.equal(isEssentialCategory(c), true, c);

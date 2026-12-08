@@ -9,7 +9,8 @@
 // onboarding o texto continua respondendo à pergunta atual (a
 // checagem de onboarding vem antes, no dispatch).
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
-import { formatBRL } from "./parse.js";
+import { formatBRL, todayBrasilia } from "./parse.js";
+import { essentialsPaceLine } from "./radar.js";
 
 /** Minúsculas, sem acento, sem pontuação, espaços colapsados. */
 export function normalizeText(text: string): string {
@@ -158,6 +159,8 @@ export interface MonthTotals {
   totalReceitas: number;
   totalDespesas: number;
   byCategory: { category: string; total: number }[];
+  /** Orçamentos do mês (getMonthData já devolve; opcional para testes antigos). */
+  budgets?: { category: string; monthly_limit: number; spent: number }[];
 }
 
 const MONTH_NAMES = [
@@ -183,7 +186,7 @@ export function monthNamePt(month: string): string {
 }
 
 /** Resposta da pergunta, com os totais reais do mês da casa. */
-export function formatQueryAnswer(query: MonthQuery, month: string, totals: MonthTotals): string {
+export function formatQueryAnswer(query: MonthQuery, month: string, totals: MonthTotals, todayIso: string = todayBrasilia()): string {
   const name = monthNamePt(month);
   switch (query.kind) {
     case "month_spent": {
@@ -193,7 +196,9 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       // v1.10.0: divisão essencial / não essencial para mostrar onde dá para economizar.
       const ess = totals.byCategory.filter((c) => isEssentialCategory(c.category)).reduce((s, c) => s + c.total, 0);
       const non = totals.totalDespesas - ess;
-      return `Em ${name} você gastou ${formatBRL(totals.totalDespesas)}.${top.length ? `\nMaiores gastos: ${lines}.` : ""}\nEssenciais ${formatBRL(ess)} · Não essenciais ${formatBRL(non)}.`;
+      // v1.11a (radar): ritmo de essenciais, só quando há orçamento de essenciais.
+      const pace = totals.budgets ? essentialsPaceLine(totals.byCategory, totals.budgets, todayIso) : null;
+      return `Em ${name} você gastou ${formatBRL(totals.totalDespesas)}.${top.length ? `\nMaiores gastos: ${lines}.` : ""}\nEssenciais ${formatBRL(ess)} · Não essenciais ${formatBRL(non)}.${pace ? `\n${pace}` : ""}`;
     }
     case "month_income": {
       if (totals.totalReceitas <= 0) return `Ainda não registrei nenhuma receita em ${name}.`;

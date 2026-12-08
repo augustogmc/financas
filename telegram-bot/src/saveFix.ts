@@ -116,6 +116,17 @@ export function buildSavedKeyboard(): InlineButton[][] {
   ];
 }
 
+/** Teclado do gasto salvo com duplicada suspeita (v1.11a): ganha [Manter]. */
+export function buildSavedKeyboardWithKeep(): InlineButton[][] {
+  return [
+    [
+      { text: "✏️ Corrigir", callback_data: `${SAVE_FIX_PREFIX}fix` },
+      { text: "↩ Desfazer", callback_data: `${SAVE_FIX_PREFIX}undo` },
+    ],
+    [{ text: "✓ Manter", callback_data: `${SAVE_FIX_PREFIX}keep` }],
+  ];
+}
+
 /** Teclado de escolha do campo a corrigir (+ Concluir volta ao resumo salvo). */
 export function buildFixFieldKeyboard(): InlineButton[][] {
   return [

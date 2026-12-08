@@ -168,6 +168,7 @@ import {
   buildFixCategoryKeyboard,
   buildFixFieldKeyboard,
   buildSavedKeyboard,
+  buildSavedKeyboardWithKeep,
   fieldPrompt,
   isCategoryForExpense,
   parseFixValue,
@@ -176,6 +177,12 @@ import {
   type ExpenseSaveState,
   type FixPatch,
 } from "../../../telegram-bot/src/saveFix.js";
+import {
+  appendRadarLines,
+  radarSaveAlerts,
+  type RadarBudget,
+  type RadarTransaction,
+} from "../../../telegram-bot/src/radar.js";
 import { refreshJwtWithLock } from "../../../telegram-bot/src/refreshLock.js";
 import {
   VIEWER_MSG,
@@ -727,7 +734,25 @@ async function handleExpenseInput(
     // corrigir/desfazer pelo bot (o app continua editando). Loga e segue.
     console.error("Falha ao gravar o estado do gasto salvo:", err instanceof Error ? err.message : err);
   }
-  await sendMessage(cfg, chatId, savedMessageText(parsed.expense), buildSavedKeyboard());
+  // v1.11a (radar): alertas determinísticos na hora de salvar — duplicada,
+  // orçamento e ritmo de essenciais. Nunca quebra a resposta do salvamento:
+  // se a consulta falhar, manda a mensagem simples.
+  let radarText = savedMessageText(parsed.expense);
+  let radarKeyboard = buildSavedKeyboard();
+  try {
+    const { result } = await getMonthData(auth, { month: currentMonth() }, {});
+    const monthData = result as {
+      transactions: RadarTransaction[];
+      byCategory: { category: string; total: number }[];
+      budgets: RadarBudget[];
+    };
+    const alerts = radarSaveAlerts(parsed.expense, monthData, saved.id, todayBrasilia());
+    radarText = appendRadarLines(radarText, alerts.lines);
+    if (alerts.duplicate) radarKeyboard = buildSavedKeyboardWithKeep();
+  } catch (err) {
+    console.error("Radar falhou (seguindo sem alertas):", err instanceof Error ? err.message : err);
+  }
+  await sendMessage(cfg, chatId, radarText, radarKeyboard);
 }
 
 // --- Extrato (v1.6 documento, v1.6.1 texto colado, v1.6.3 foto) ---------
@@ -1331,6 +1356,13 @@ async function handleSaveFixCallback(
       chatId,
       "Você só pode consultar esta casa — não pode corrigir nem desfazer lançamentos. Peça ao dono para liberar a adição."
     );
+    return;
+  }
+
+  // Manter (v1.11a): confirma que o gasto duplicado suspeito é válido.
+  // Não mexe no estado: Corrigir/Desfazer continuam valendo 30 minutos.
+  if (data === `${SAVE_FIX_PREFIX}keep`) {
+    await sendMessage(cfg, chatId, "Beleza, mantive o lançamento 👍");
     return;
   }
 
