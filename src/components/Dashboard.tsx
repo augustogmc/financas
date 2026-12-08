@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
-import { DEFAULT_CATEGORIES, INCOME_CATEGORIES } from "@/lib/categories";
+import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
 import type { AuditLog, Budget, Goal, Household, HouseholdMember, Transaction, TransactionType } from "@/lib/types";
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa";
@@ -212,6 +212,8 @@ export default function Dashboard({ email }: { email: string }) {
   );
   const totalReceitas = monthTx.filter((t) => t.type === "receita").reduce((s, t) => s + Number(t.amount), 0);
   const totalDespesas = monthTx.filter((t) => t.type === "despesa").reduce((s, t) => s + Number(t.amount), 0);
+  const totalEssenciais = monthTx.filter((t) => t.type === "despesa" && isEssentialCategory(t.category)).reduce((s, t) => s + Number(t.amount), 0);
+  const totalNaoEssenciais = totalDespesas - totalEssenciais;
   const saldoMes = totalReceitas - totalDespesas;
   const saldoAcumulado = useMemo(() => {
     const end = `${month}-31`;
@@ -347,13 +349,15 @@ export default function Dashboard({ email }: { email: string }) {
             <div className="card stat"><span className="muted">Saldo do mês</span><b className={saldoMes >= 0 ? "pos" : "neg"}>{brl(saldoMes)}</b></div>
             <div className="card stat"><span className="muted">Receitas</span><b className="pos">{brl(totalReceitas)}</b></div>
             <div className="card stat"><span className="muted">Despesas</span><b className="neg">{brl(totalDespesas)}</b></div>
+            <div className="card stat"><span className="muted">Essenciais</span><b className="neg">{brl(totalEssenciais)}</b></div>
+            <div className="card stat"><span className="muted">Não essenciais</span><b className="neg">{brl(totalNaoEssenciais)}</b></div>
             <div className="card stat"><span className="muted">Saldo acumulado</span><b>{brl(saldoAcumulado)}</b></div>
           </div>
           <div className="card">
             <h2>Despesas por categoria</h2>
             {byCategory.length === 0 ? <p className="muted">Nenhuma despesa neste mês.</p> : byCategory.map((c) => (
               <div key={c.category} style={{ margin: "8px 0" }}>
-                <div className="row" style={{ justifyContent: "space-between" }}><span>{c.category}</span><strong>{brl(c.total)}</strong></div>
+                <div className="row" style={{ justifyContent: "space-between" }}><span>{c.category} <span className="muted">· {isEssentialCategory(c.category) ? "essencial" : "não essencial"}</span></span><strong>{brl(c.total)}</strong></div>
                 <div className="bar"><div style={{ width: `${totalDespesas ? (c.total / totalDespesas) * 100 : 0}%` }} /></div>
               </div>
             ))}

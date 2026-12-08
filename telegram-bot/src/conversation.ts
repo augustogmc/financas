@@ -8,7 +8,7 @@
 // -> pergunta de consulta -> extrato -> gasto único. Durante o
 // onboarding o texto continua respondendo à pergunta atual (a
 // checagem de onboarding vem antes, no dispatch).
-import { DEFAULT_CATEGORIES } from "./categories.js";
+import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
 import { formatBRL } from "./parse.js";
 
 /** Minúsculas, sem acento, sem pontuação, espaços colapsados. */
@@ -190,7 +190,10 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       if (totals.totalDespesas <= 0) return `Ainda não registrei nenhum gasto em ${name}.`;
       const top = [...totals.byCategory].sort((a, b) => b.total - a.total).slice(0, 3);
       const lines = top.map((c) => `${c.category} — ${formatBRL(c.total)}`).join("; ");
-      return `Em ${name} você gastou ${formatBRL(totals.totalDespesas)}.${top.length ? `\nMaiores gastos: ${lines}.` : ""}`;
+      // v1.10.0: divisão essencial / não essencial para mostrar onde dá para economizar.
+      const ess = totals.byCategory.filter((c) => isEssentialCategory(c.category)).reduce((s, c) => s + c.total, 0);
+      const non = totals.totalDespesas - ess;
+      return `Em ${name} você gastou ${formatBRL(totals.totalDespesas)}.${top.length ? `\nMaiores gastos: ${lines}.` : ""}\nEssenciais ${formatBRL(ess)} · Não essenciais ${formatBRL(non)}.`;
     }
     case "month_income": {
       if (totals.totalReceitas <= 0) return `Ainda não registrei nenhuma receita em ${name}.`;

@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatBRL } from "../src/parse.js";
+import { isEssentialCategory } from "../src/categories.js";
 import {
   detectQuery,
   detectSmallTalk,
@@ -137,6 +138,17 @@ test("resposta de gasto do mês com as 3 maiores categorias", () => {
   assert.match(a, /Transporte — R\$\s300,00/);
   assert.match(a, /Lazer e entretenimento — R\$\s234,56/);
   assert.doesNotMatch(a, /Contas/);
+  // v1.10.0: divisão essencial / não essencial (essenciais: Alimentação 500 + Transporte 300 + Moradia 200).
+  assert.match(a, /Essenciais R\$\s1\.000,00 · Não essenciais R\$\s234,56/);
+});
+
+test("essencial / não essencial por categoria (v1.10.0)", () => {
+  for (const c of ["Moradia", "Alimentação", "Saúde", "Transporte", "Educação", "Impostos e taxas", "Dívidas e financiamentos"]) {
+    assert.equal(isEssentialCategory(c), true, c);
+  }
+  for (const c of ["Cuidados pessoais e vestuário", "Tecnologia e assinaturas", "Lazer e entretenimento", "Diversos"]) {
+    assert.equal(isEssentialCategory(c), false, c);
+  }
 });
 
 test("resposta de gasto do mês sem lançamentos", () => {
