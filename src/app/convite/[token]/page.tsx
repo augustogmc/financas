@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import { supabase, createEphemeralClient } from "@/lib/supabase";
 
 interface InviteInfo {
   household_id: string;
@@ -35,6 +35,7 @@ export default function ConvitePage() {
   const [linkExpires, setLinkExpires] = useState("");
   const [linkMsg, setLinkMsg] = useState("");
   const [linkLoading, setLinkLoading] = useState(false);
+  const [linkPassword, setLinkPassword] = useState("");
 
   useEffect(() => {
     if (!token) { setError("Link de convite inválido."); setLoading(false); return; }
@@ -78,11 +79,24 @@ export default function ConvitePage() {
   // Vincular o Telegram da pessoa convidada logo após aceitar, sem
   // precisar procurar a aba Conta: gera o código e abre o bot com a
   // mensagem /vincular já digitada.
-  async function generateLinkCode() {
+  // v1.16.0: mesmo fluxo da aba Conta (v1.14.0) — o bot ganha uma sessão
+  // PRÓPRIA, criada com a senha do app uma só vez num cliente efêmero.
+  // O fluxo antigo mandava o refresh token da sessão do app e o vínculo
+  // morria na primeira renovação. NUNCA dar signOut no cliente efêmero.
+  async function generateLinkCode(e?: React.FormEvent) {
+    e?.preventDefault();
     setLinkMsg(""); setLinkCode(""); setLinkLoading(true);
+    if (!linkPassword) { setLinkMsg("Digite sua senha do app para criar a sessão do bot."); setLinkLoading(false); return; }
     const { data: session } = await supabase.auth.getSession();
-    const refreshToken = session.session?.refresh_token;
-    if (!refreshToken) { setLinkMsg("Sessão expirada. Entre de novo e tente outra vez."); setLinkLoading(false); return; }
+    const botClient = createEphemeralClient();
+    const { data, error } = await botClient.auth.signInWithPassword({ email: session.session?.user.email ?? email, password: linkPassword });
+    setLinkPassword("");
+    const refreshToken = data.session?.refresh_token;
+    if (error || !refreshToken) {
+      setLinkMsg(error?.message === "Invalid login credentials" ? "Senha incorreta." : "Não consegui entrar para criar a sessão do bot. Confira a senha e tente de novo.");
+      setLinkLoading(false);
+      return;
+    }
     const res = await fetch("/api/telegram/link-code", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.session?.access_token ?? ""}` },
@@ -117,10 +131,18 @@ export default function ConvitePage() {
               <p className="muted">
                 Para lançar gastos pelo bot @Fianceirobot, vincule o seu
                 Telegram agora — é o mesmo passo que a aba Conta do app faz.
+                Digite sua senha do app uma só vez: ela cria uma sessão
+                própria para o bot e não fica guardada.
               </p>
-              <button onClick={() => void generateLinkCode()} disabled={linkLoading}>
-                {linkLoading ? "Gerando…" : "Gerar código e abrir o Telegram"}
-              </button>
+              <form onSubmit={(e) => void generateLinkCode(e)}>
+                <label>Sua senha do app</label>
+                <input type="password" required minLength={6} value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Senha do app" autoComplete="current-password" />
+                <div style={{ marginTop: 12 }}>
+                  <button type="submit" disabled={linkLoading}>
+                    {linkLoading ? "Gerando…" : "Gerar código e abrir o Telegram"}
+                  </button>
+                </div>
+              </form>
               {linkMsg && <p>{linkMsg}</p>}
               {linkCode && (
                 <>

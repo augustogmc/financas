@@ -85,7 +85,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.15.0";
+export const BACKEND_VERSION = "1.16.0";
 
 export class HttpError extends Error {
   status: number;
