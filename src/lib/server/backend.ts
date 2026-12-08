@@ -79,13 +79,18 @@ import { todayBrasilia } from "../../../telegram-bot/src/parse.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 import { runFixedBillReminders } from "./fixedBillReminders.js";
 import {
+  computeProjection,
+  normalizeName,
+  variableAverage,
+} from "../../../telegram-bot/src/projection.js";
+import {
   formatInstallmentDescription,
   installmentDates,
   planProgress,
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.16.1";
+export const BACKEND_VERSION = "1.17.0";
 
 export class HttpError extends Error {
   status: number;
@@ -465,6 +470,47 @@ export const getMonthData: Handler = async (auth, body) => {
       monthlyIncome,
       unpaidFixed,
     },
+  };
+};
+
+/** Projeção de saldo 3/6/12 meses (v1.17.0): leitura determinística,
+ * sem IA — só devolve o cálculo com o JWT do usuário e RLS da casa
+ * (mesmo padrão de leitura do getMonthData).
+ * Sem dupla contagem: parcelas passadas e contas fixas pagas ficam
+ * fora da média variável; parcelas futuras entram por vencimento. */
+export const getProjection: Handler = async (auth) => {
+  const { db, household } = auth;
+  const hid = household.id;
+  const today = todayBrasilia();
+  const month = today.slice(0, 7);
+  const [tx, prof, fb] = await Promise.all([
+    db.from("transactions").select("type,amount,date,description,installment_plan_id").eq("household_id", hid),
+    db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
+    db.from("fixed_bills").select("name,amount,is_active").eq("household_id", hid),
+  ]);
+  const err = tx.error ?? fb.error;
+  if (err) throw new Error(err.message);
+  const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null }[];
+  const currentBalance = rows.reduce(
+    (s, t) => s + (t.type === "receita" ? Number(t.amount) : -Number(t.amount)),
+    0
+  );
+  const bills = (fb.data ?? []) as { name: string; amount: number; is_active: boolean }[];
+  const fixedBillNames = new Set(bills.map((b) => normalizeName(b.name)));
+  const fixedBillsMonthly = bills.filter((b) => b.is_active).reduce((s, b) => s + Number(b.amount), 0);
+  const { average, monthsWithHistory } = variableAverage(rows, fixedBillNames, month);
+  const futureInstallments = rows
+    .filter((t) => t.installment_plan_id !== null && t.installment_plan_id !== undefined && t.date > today)
+    .map((t) => ({ date: t.date, amount: Number(t.amount) }));
+  const monthlyIncome = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
+  return {
+    entityType: "projection",
+    entityId: null,
+    result: computeProjection(
+      { currentBalance, monthlyIncome, fixedBillsMonthly, variableMonthlyAverage: average, monthsWithHistory, futureInstallments },
+      today,
+      month
+    ),
   };
 };
 

@@ -10,6 +10,7 @@
 // checagem de onboarding vem antes, no dispatch).
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
 import { formatBRL, todayBrasilia } from "./parse.js";
+import { computeProjection, type ProjectionResult } from "./projection.js";
 import { essentialsPaceLine } from "./radar.js";
 import { computeSafeToSpend } from "./safeToSpend.js";
 
@@ -100,7 +101,23 @@ export type MonthQuery =
   | { kind: "month_income" }
   | { kind: "month_balance" }
   | { kind: "safe_to_spend" }
+  | { kind: "projection" }
   | { kind: "category_spent"; category: string };
+
+/**
+ * v1.17.0: detecção da projeção de saldo — ANTES do guarda de dígitos
+ * do detectQuery, porque "quanto vou ter em 3 meses?" tem número.
+ * Casa com "projeção de saldo", "projetar meu saldo", "quanto vou
+ * ter em 3/6/12 meses?", "quanto terei em X meses?" e "quanto vou ter?".
+ */
+export function detectProjection(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  if (/projecao|projetar/.test(n)) return { kind: "projection" };
+  if (/quanto (vou ter|terei|ter) em \d+ meses/.test(n)) return { kind: "projection" };
+  if (/quanto (vou ter|terei)/.test(n)) return { kind: "projection" };
+  return null;
+}
 
 /** Apelidos que o usuário usa ao perguntar por categoria — ex.:
  * "quanto gastei no mercado esse mês?" casa com Alimentação, mesmo
@@ -133,6 +150,11 @@ const CATEGORIES_NORM = DEFAULT_CATEGORIES.map((name) => ({
  * Devolve null para qualquer outra coisa (o fluxo segue normal).
  */
 export function detectQuery(text: string): MonthQuery | null {
+  // v1.17.0: projeção primeiro — tem dígito ("em 3 meses?") e o
+  // guarda abaixo rejeitaria qualquer mensagem com número.
+  const projection = detectProjection(text);
+  if (projection) return projection;
+
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
@@ -170,6 +192,8 @@ export interface MonthTotals {
   /** v1.15.0: renda mensal do usuário e contas fixas não pagas no mês. */
   monthlyIncome?: number | null;
   unpaidFixed?: number;
+  /** v1.17.0: projeção de saldo (getProjection). */
+  projection?: ProjectionResult;
 }
 
 const MONTH_NAMES = [
@@ -240,6 +264,18 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       }
       const dayWord = r.daysLeft === 1 ? "hoje, último dia do mês" : `por dia nos próximos ${r.daysLeft} dias`;
       return `Você pode gastar ${formatBRL(r.safeDay)} ${dayWord}.\nNo mês ainda sobram ${formatBRL(r.safeMonth)}.\n${detail}`;
+    }
+    case "projection": {
+      const p = totals.projection;
+      if (!p || !p.hasIncome) {
+        return "Você ainda não me disse sua renda mensal. Use /configurar ou informe na aba Conta do app, que eu projeto seu saldo.";
+      }
+      const val = (v: number) => `${formatBRL(v)}${v < 0 ? " (saldo negativo)" : ""}`;
+      const detail = `Considerando renda ${formatBRL(p.monthlyIncome as number)}, contas fixas ${formatBRL(p.fixedBillsMonthly)} e média de gastos variáveis ${formatBRL(p.variableMonthlyAverage)} por mês.`;
+      const history = p.hasHistory
+        ? ""
+        : "\nSem histórico de gastos — projeção só com renda e contas fixas.";
+      return `Em 3 meses: ${val(p.projected3)} · em 6 meses: ${val(p.projected6)} · em 12 meses: ${val(p.projected12)}.\n${detail}${history}`;
     }
   }
 }

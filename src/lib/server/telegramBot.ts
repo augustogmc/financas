@@ -228,6 +228,7 @@ import {
   getMonthData,
   getOnboardingContext,
   getOnboardingState,
+  getProjection,
   importTransactions,
   listFixedBills,
   logAiUsage,
@@ -1041,6 +1042,13 @@ async function handleUsageCommand(cfg: BotConfig, auth: Authed, chatId: number):
 async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, query: MonthQuery): Promise<void> {
   const month = currentMonth();
   try {
+    // v1.17.0: projeção usa o getProjection (não o getMonthData).
+    if (query.kind === "projection") {
+      const { result } = await getProjection(auth, {}, {});
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], projection: result as MonthTotals["projection"] };
+      await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
     const { result } = await getMonthData(auth, { month }, {});
     const totals = result as MonthTotals;
     await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));

@@ -96,6 +96,93 @@ test("pergunta de saldo", () => {
   assert.deepEqual(detectQuery("meu saldo"), { kind: "month_balance" });
 });
 
+test("projeção de saldo vira consulta de projeção (v1.17.0)", () => {
+  assert.deepEqual(detectQuery("projeção de saldo"), { kind: "projection" });
+  assert.deepEqual(detectQuery("qual a projeção do meu saldo?"), { kind: "projection" });
+  assert.deepEqual(detectQuery("projetar meu saldo"), { kind: "projection" });
+  assert.deepEqual(detectQuery("quanto vou ter em 3 meses?"), { kind: "projection" });
+  assert.deepEqual(detectQuery("quanto vou ter em 6 meses?"), { kind: "projection" });
+  assert.deepEqual(detectQuery("quanto vou ter em 12 meses?"), { kind: "projection" });
+  assert.deepEqual(detectQuery("quanto terei em 6 meses?"), { kind: "projection" });
+  assert.deepEqual(detectQuery("quanto vou ter?"), { kind: "projection" });
+  // "quanto tenho?" continua sendo saldo do mês, não projeção.
+  assert.deepEqual(detectQuery("quanto tenho?"), { kind: "month_balance" });
+});
+
+test("resposta da projeção com os três valores e as premissas", () => {
+  const totals: MonthTotals = {
+    ...TOTALS,
+    projection: {
+      hasIncome: true,
+      hasHistory: true,
+      currentBalance: 1000,
+      monthlyIncome: 4800,
+      fixedBillsMonthly: 120,
+      variableMonthlyAverage: 900,
+      monthsWithHistory: 3,
+      futureInstallments12: 90,
+      projected3: 12250,
+      projected6: 23590,
+      projected12: 46270,
+    },
+  };
+  const answer = formatQueryAnswer({ kind: "projection" }, "2026-12", totals, "2026-12-08");
+  assert.match(answer, new RegExp(`Em 3 meses: ${formatBRL(12250).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(answer, /em 6 meses: /);
+  assert.match(answer, /em 12 meses: /);
+  assert.match(answer, /Considerando renda /);
+  assert.match(answer, /contas fixas /);
+  assert.match(answer, /média de gastos variáveis /);
+});
+
+test("projeção sem renda pede para configurar", () => {
+  const answer = formatQueryAnswer({ kind: "projection" }, "2026-12", TOTALS, "2026-12-08");
+  assert.match(answer, /ainda não me disse sua renda mensal/);
+  assert.match(answer, /\/configurar/);
+});
+
+test("projeção sem histórico avisa que é só renda e fixas", () => {
+  const totals: MonthTotals = {
+    ...TOTALS,
+    projection: {
+      hasIncome: true,
+      hasHistory: false,
+      currentBalance: 500,
+      monthlyIncome: 4800,
+      fixedBillsMonthly: 120,
+      variableMonthlyAverage: 0,
+      monthsWithHistory: 0,
+      futureInstallments12: 0,
+      projected3: 14540,
+      projected6: 28580,
+      projected12: 56660,
+    },
+  };
+  const answer = formatQueryAnswer({ kind: "projection" }, "2026-12", totals, "2026-12-08");
+  assert.match(answer, /Sem histórico de gastos/);
+});
+
+test("projeção negativa marca saldo negativo", () => {
+  const totals: MonthTotals = {
+    ...TOTALS,
+    projection: {
+      hasIncome: true,
+      hasHistory: true,
+      currentBalance: -200,
+      monthlyIncome: 2000,
+      fixedBillsMonthly: 500,
+      variableMonthlyAverage: 1800,
+      monthsWithHistory: 2,
+      futureInstallments12: 100,
+      projected3: -1200,
+      projected6: -2100,
+      projected12: -3900,
+    },
+  };
+  const answer = formatQueryAnswer({ kind: "projection" }, "2026-12", totals, "2026-12-08");
+  assert.match(answer, /saldo negativo/);
+});
+
 test("quanto posso gastar vira consulta de safe-to-spend (v1.15.0)", () => {
   assert.deepEqual(detectQuery("quanto posso gastar?"), { kind: "safe_to_spend" });
   assert.deepEqual(detectQuery("quanto posso gastar hoje?"), { kind: "safe_to_spend" });

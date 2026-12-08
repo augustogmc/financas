@@ -214,11 +214,27 @@ async function backendMonthData(
   };
 }
 
+/** Projeção de saldo (v1.17.0): GET /api/projection devolve o `result` do getProjection. */
+async function backendProjection(jwt: string): Promise<MonthTotals["projection"]> {
+  const res = await fetch(`${BACKEND_URL}/api/projection`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/projection falhou (${res.status}).`);
+  return (await res.json()) as MonthTotals["projection"];
+}
+
 /** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
 async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
   const month = todayBrasilia().slice(0, 7);
   try {
     const jwt = await getJwt();
+    // v1.17.0: projeção usa o getProjection (não o getMonthData).
+    if (query.kind === "projection") {
+      const projection = await backendProjection(jwt);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], projection };
+      await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
     const totals = await backendMonthData(jwt, month);
     await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
   } catch (err) {

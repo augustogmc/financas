@@ -8,6 +8,21 @@ import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, Ins
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
 
+/** Projeção de saldo (v1.17.0): devolvida por GET /api/projection. */
+interface ProjectionData {
+  hasIncome: boolean;
+  hasHistory: boolean;
+  currentBalance: number;
+  monthlyIncome: number | null;
+  fixedBillsMonthly: number;
+  variableMonthlyAverage: number;
+  monthsWithHistory: number;
+  futureInstallments12: number;
+  projected3: number;
+  projected6: number;
+  projected12: number;
+}
+
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
   const { data: session } = await supabase.auth.getSession();
@@ -31,6 +46,8 @@ export default function Dashboard({ email }: { email: string }) {
 
   // Renda mensal (v1.15.0): por usuário; alimenta o "quanto posso gastar".
   const [monthlyIncome, setMonthlyIncome] = useState<number | null>(null);
+  // Projeção de saldo (v1.17.0): null até o GET /api/projection responder.
+  const [projection, setProjection] = useState<ProjectionData | null>(null);
   const [incomeInput, setIncomeInput] = useState("");
   const [incomeMsg, setIncomeMsg] = useState("");
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -124,13 +141,14 @@ export default function Dashboard({ email }: { email: string }) {
     setLoading(true); setError("");
     const { data: sess } = await supabase.auth.getSession();
     const uid = sess.session?.user.id ?? "";
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
       supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
       apiFetch("/api/installments"),
       supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
+      apiFetch("/api/projection"),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -143,6 +161,8 @@ export default function Dashboard({ email }: { email: string }) {
       const inc = (pf as { monthly_income: number | null } | null)?.monthly_income ?? null;
       setMonthlyIncome(inc);
       setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
+      const pj = projRes.json as Partial<ProjectionData>;
+      if (typeof pj.projected3 === "number") setProjection(pj as ProjectionData);
     }
     setLoading(false);
   }, [month]);
@@ -522,6 +542,36 @@ export default function Dashboard({ email }: { email: string }) {
                     )}
                   </p>
                   <p className="muted">Renda {brl(monthlyIncome)} − já gasto {brl(totalDespesas)} − contas a pagar {brl(unpaid)} · {daysLeft} {daysLeft === 1 ? "dia restante" : "dias restantes"} no mês.</p>
+                </>
+              );
+            })()}
+          </div>
+          <div className="card">
+            <h2>Projeção de saldo</h2>
+            {(() => {
+              // Enquanto carrega, a projeção ainda é null — não mostrar o
+              // aviso de "informe sua renda" antes dos dados chegarem.
+              if (projection === null) {
+                return loading
+                  ? <p className="muted">Carregando…</p>
+                  : <p className="muted">Não consegui carregar a projeção.</p>;
+              }
+              if (!projection.hasIncome) {
+                return <p className="muted">Informe sua renda mensal na aba Conta para projetar seu saldo.</p>;
+              }
+              const line = (m: number, v: number) => (
+                <p key={m} style={{ margin: "4px 0" }}>
+                  em {m} meses: <strong className={v < 0 ? "neg" : ""}>{brl(v)}</strong>
+                  {v < 0 ? " · saldo negativo" : ""}
+                </p>
+              );
+              return (
+                <>
+                  {line(3, projection.projected3)}
+                  {line(6, projection.projected6)}
+                  {line(12, projection.projected12)}
+                  <p className="muted">Renda {brl(projection.monthlyIncome as number)} − fixas {brl(projection.fixedBillsMonthly)} − média variável {brl(projection.variableMonthlyAverage)} / mês · parcelas futuras {brl(projection.futureInstallments12)}</p>
+                  {!projection.hasHistory && <p className="muted">Sem histórico de gastos — projeção só com renda e contas fixas.</p>}
                 </>
               );
             })()}
