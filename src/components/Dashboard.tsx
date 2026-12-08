@@ -501,7 +501,11 @@ export default function Dashboard({ email }: { email: string }) {
             {(() => {
               const unpaid = fixedBills.filter((b) => b.is_active && b.last_paid_month !== month).reduce((s, b) => s + Number(b.amount), 0);
               if (monthlyIncome === null) {
-                return <p className="muted">Informe sua renda mensal na aba Conta para eu calcular quanto você pode gastar por dia até o fim do mês.</p>;
+                // Enquanto carrega, a renda ainda é null — não mostrar o
+                // aviso de "informe sua renda" antes dos dados chegarem.
+                return loading
+                  ? <p className="muted">Carregando…</p>
+                  : <p className="muted">Informe sua renda mensal na aba Conta para eu calcular quanto você pode gastar por dia até o fim do mês.</p>;
               }
               const lastDay = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate();
               const today = Number(todayISO().slice(8, 10));
