@@ -60,15 +60,18 @@ import {
   buildFixFieldKeyboard,
   buildSavedKeyboard,
   buildSavedKeyboardWithKeep,
+  buildSavedPlanKeyboard,
   fieldPrompt,
   isCategoryForExpense,
   isSaveStateExpired,
   parseFixValue,
   savedMessageText,
   savedOneLiner,
+  savedPlanMessageText,
   type ExpenseSaveState,
   type FixPatch,
 } from "./saveFix.js";
+import { parseInstallmentMention } from "./installments.js";
 import {
   appendRadarLines,
   radarSaveAlerts,
@@ -274,6 +277,38 @@ async function backendDeleteTransaction(jwt: string, id: string): Promise<void> 
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `DELETE /api/transactions/${id} falhou (${res.status}).`);
+  }
+}
+
+/** POST /api/installments (v1.13.0 — criar plano parcelado). */
+async function backendCreateInstallmentPlan(
+  jwt: string,
+  input: { description: string; total_amount: number; installments: number; category: string; start_date: string }
+): Promise<{ plan: { id: string }; transactions: { id: string; amount: number }[] }> {
+  const res = await fetch(`${BACKEND_URL}/api/installments`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    plan?: { id: string };
+    transactions?: { id: string; amount: number }[];
+  };
+  if (!res.ok) throw new Error(body.error ?? `POST /api/installments falhou (${res.status}).`);
+  return { plan: body.plan as { id: string }, transactions: body.transactions ?? [] };
+}
+
+/** DELETE /api/installments/:id (v1.13.0 — desfazer o plano inteiro). */
+async function backendDeleteInstallmentPlan(jwt: string, id: string): Promise<void> {
+  const res = await fetch(`${BACKEND_URL}/api/installments/${id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ all: true }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `DELETE /api/installments/${id} falhou (${res.status}).`);
   }
 }
 
@@ -528,6 +563,43 @@ async function handleExpenseInput(
     // não é mais enviada. Sem valor, pergunta o valor; sem entender
     // nada, pergunta o que a pessoa queria — em vez de repetir o erro.
     await bot.sendMessage(chatId, parsed.code === "no_value" ? missingValueText() : humanFallbackText());
+    return;
+  }
+
+  // v1.13.0: parcelamento no texto ("comprei geladeira 1200 em 12x").
+  // A contagem é determinística (sem IA); o resto vem do gasto extraído.
+  const installments = parsed.expense.type === "despesa" ? parseInstallmentMention(maskedText) : null;
+  if (installments !== null) {
+    let created: { plan: { id: string }; transactions: { id: string; amount: number }[] };
+    try {
+      created = await backendCreateInstallmentPlan(jwt, {
+        description: parsed.expense.description,
+        total_amount: parsed.expense.amount,
+        installments,
+        category: parsed.expense.category,
+        start_date: parsed.expense.date,
+      });
+    } catch (err) {
+      await bot.sendMessage(chatId, `Não consegui salvar o parcelamento: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+      return;
+    }
+    const firstTx = created.transactions[0];
+    const installmentExpense = {
+      ...parsed.expense,
+      amount: firstTx?.amount ?? Math.round((parsed.expense.amount / installments) * 100) / 100,
+    };
+    savedStates.set(chatId, {
+      kind: "saved",
+      transactionId: firstTx?.id ?? "",
+      expense: installmentExpense,
+      createdAtMs: Date.now(),
+      installmentPlanId: created.plan.id,
+      installmentsTotal: installments,
+      installmentTotalAmount: parsed.expense.amount,
+    });
+    await bot.sendMessage(chatId, savedPlanMessageText(installmentExpense, installments, parsed.expense.amount), {
+      reply_markup: { inline_keyboard: buildSavedPlanKeyboard() },
+    });
     return;
   }
 
@@ -1041,6 +1113,24 @@ async function handleSaveFixCallback(
 
   // Desfazer: apaga a transação salva.
   if (data === `${SAVE_FIX_PREFIX}undo`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      try {
+        const jwt = await getJwt();
+        await backendDeleteInstallmentPlan(jwt, state.installmentPlanId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "erro desconhecido";
+        if (msg.includes("(404)")) {
+          savedStates.delete(chatId);
+          await bot.sendMessage(chatId, "Não encontrei mais esse plano — pode ter sido excluído no app.");
+          return;
+        }
+        await bot.sendMessage(chatId, `Não consegui desfazer: ${msg}`);
+        return;
+      }
+      savedStates.delete(chatId);
+      await bot.sendMessage(chatId, "Pronto, desfiz — o plano parcelado foi apagado.");
+      return;
+    }
     try {
       const jwt = await getJwt();
       await backendDeleteTransaction(jwt, state.transactionId);
@@ -1061,6 +1151,12 @@ async function handleSaveFixCallback(
 
   // Concluir: volta ao resumo do gasto salvo (sai do modo de correção).
   if (data === `${SAVE_FIX_PREFIX}back`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      await bot.sendMessage(chatId, savedPlanMessageText(state.expense, state.installmentsTotal ?? 0, state.installmentTotalAmount ?? state.expense.amount), {
+        reply_markup: { inline_keyboard: buildSavedPlanKeyboard() },
+      });
+      return;
+    }
     savedStates.set(chatId, {
       kind: "saved",
       transactionId: state.transactionId,
@@ -1073,8 +1169,13 @@ async function handleSaveFixCallback(
     return;
   }
 
-  // Abrir o menu de campos a corrigir.
+  // Abrir o menu de campos a corrigir. Plano parcelado não corrige no
+  // bot (v1.13.0): a correção é no app, na aba Parcelas.
   if (data === `${SAVE_FIX_PREFIX}fix`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      await bot.sendMessage(chatId, "Para corrigir um plano parcelado, edite no app, na aba Parcelas. Por aqui dá para desfazer o plano inteiro.");
+      return;
+    }
     await bot.sendMessage(chatId, `O que você quer corrigir?\n\n${savedOneLiner(state.expense)}`, {
       reply_markup: { inline_keyboard: buildFixFieldKeyboard() },
     });

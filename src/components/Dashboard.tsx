@@ -4,9 +4,9 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
-import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, Transaction, TransactionType } from "@/lib/types";
+import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
 
-type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas";
+type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
 
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -80,13 +80,22 @@ export default function Dashboard({ email }: { email: string }) {
   const [fbMsg, setFbMsg] = useState("");
   const [pendingPay, setPendingPay] = useState<string | null>(null);
 
+  // Parcelas (v1.13.0)
+  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
+  const [ipDesc, setIpDesc] = useState("");
+  const [ipTotal, setIpTotal] = useState("");
+  const [ipCount, setIpCount] = useState("12");
+  const [ipStartDate, setIpStartDate] = useState(todayISO());
+  const [ipCategory, setIpCategory] = useState("Moradia");
+  const [ipMsg, setIpMsg] = useState("");
+
   // Confirmação inline de exclusão em dois passos (v1.7.2 — sem
   // window.confirm, que navegadores automatizados dispensam sozinhos e
   // nunca deixam a exclusão se concluir): o primeiro clique arma a
   // confirmação da linha; o segundo executa. Nada é excluído com um
   // clique só. Um único estado armado por vez: armar outra linha
   // desarma a anterior.
-  type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member" | "fixed_bill"; id: string };
+  type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member" | "fixed_bill" | "installment_plan"; id: string };
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void) {
     const armed = pendingDelete?.kind === kind && pendingDelete?.id === id;
@@ -108,11 +117,12 @@ export default function Dashboard({ email }: { email: string }) {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
       supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
+      apiFetch("/api/installments"),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -121,6 +131,7 @@ export default function Dashboard({ email }: { email: string }) {
       setBudgets((bd ?? []) as Budget[]);
       setGoals((gl ?? []) as Goal[]);
       setFixedBills((fb ?? []) as FixedBill[]);
+      setInstallmentPlans(Array.isArray(ipRes.json) ? (ipRes.json as InstallmentPlan[]) : []);
     }
     setLoading(false);
   }, [month]);
@@ -363,6 +374,32 @@ export default function Dashboard({ email }: { email: string }) {
     }
   }
 
+  // Parcelas (v1.13.0): escrita passa pelo back-end (auditada); a
+  // listagem também (o progresso é calculado no servidor).
+  async function addInstallmentPlan(e: React.FormEvent) {
+    e.preventDefault();
+    setIpMsg("");
+    const total = Number(ipTotal.replace(",", "."));
+    const count = Number(ipCount);
+    if (!ipDesc.trim() || !(total > 0) || !Number.isInteger(count) || count < 2 || count > 48 || !/^\d{4}-\d{2}-\d{2}$/.test(ipStartDate)) {
+      setIpMsg("Informe descrição, valor total maior que zero, de 2 a 48 parcelas e a data da 1ª parcela.");
+      return;
+    }
+    const res = await apiFetch("/api/installments", {
+      method: "POST",
+      body: JSON.stringify({ description: ipDesc.trim(), total_amount: total, installments: count, category: ipCategory, start_date: ipStartDate }),
+    });
+    if (res.status !== 200) setIpMsg(String(res.json.error ?? "Não consegui salvar o parcelamento."));
+    else { setIpDesc(""); setIpTotal(""); setIpMsg("Parcelamento salvo — as parcelas já aparecem nos meses certos."); await load(); }
+  }
+
+  async function deleteInstallmentPlan(id: string) {
+    setIpMsg("");
+    const res = await apiFetch(`/api/installments/${id}`, { method: "DELETE" });
+    if (res.status !== 200) setIpMsg(String(res.json.error ?? "Não consegui excluir o plano."));
+    else { setIpMsg("Plano excluído — as parcelas futuras foram apagadas; as já vencidas ficam."); await load(); }
+  }
+
   async function signOut() {
     await supabase.auth.signOut();
     router.push("/login");
@@ -398,9 +435,9 @@ export default function Dashboard({ email }: { email: string }) {
       </div>
 
       <nav className="tabs">
-        {(["resumo", "lancamentos", "orcamentos", "metas", "contas-fixas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
+        {(["resumo", "lancamentos", "orcamentos", "metas", "contas-fixas", "parcelas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "contas-fixas" ? "Contas fixas" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
+            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "contas-fixas" ? "Contas fixas" : t === "parcelas" ? "Parcelas" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
           </button>
         ))}
       </nav>
@@ -598,6 +635,45 @@ export default function Dashboard({ email }: { email: string }) {
                         {deleteButton("fixed_bill", b.id, "Excluir", () => void deleteFixedBill(b.id))}
                       </span>
                     )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {tab === "parcelas" && (
+        <>
+          {canWrite && (
+          <div className="card">
+            <h2>Novo parcelamento</h2>
+            <form onSubmit={addInstallmentPlan}>
+              <div className="grid">
+                <div><label>Descrição</label><input required value={ipDesc} onChange={(e) => setIpDesc(e.target.value)} placeholder="Ex.: Geladeira" /></div>
+                <div><label>Valor total (R$)</label><input inputMode="decimal" required placeholder="0,00" value={ipTotal} onChange={(e) => setIpTotal(e.target.value)} /></div>
+                <div><label>Nº de parcelas</label><input inputMode="numeric" required placeholder="12" value={ipCount} onChange={(e) => setIpCount(e.target.value.replace(/\D/g, "").slice(0, 2))} /></div>
+                <div><label>Data da 1ª parcela</label><input type="date" required value={ipStartDate} onChange={(e) => setIpStartDate(e.target.value)} /></div>
+                <div><label>Categoria</label><select value={ipCategory} onChange={(e) => setIpCategory(e.target.value)}>{DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
+              </div>
+              <div style={{ marginTop: 12 }}><button type="submit">Salvar parcelamento</button></div>
+            </form>
+            <p className="muted">Cada parcela vira um lançamento de despesa no mês certo, com a descrição “(i/N)”. A última parcela absorve o resto do arredondamento.</p>
+            {ipMsg && <p>{ipMsg}</p>}
+          </div>
+          )}
+          <div className="card">
+            <h2>Planos de parcelamento</h2>
+            {installmentPlans.length === 0 ? <p className="muted">Nenhum parcelamento ainda. Cadastre o primeiro acima — ou mande no bot: “comprei geladeira 1200 em 12x”.</p> : installmentPlans.map((p) => {
+              const next = p.progress.nextDate ? p.progress.nextDate.split("-").reverse().join("/") : null;
+              const line = p.progress.nextDate
+                ? `parcela ${p.progress.current} de ${p.progress.total} · próxima ${brl(Number(p.progress.nextAmount ?? 0))} em ${next}`
+                : `parcela ${p.progress.current} de ${p.progress.total} · concluído`;
+              return (
+                <div key={p.id} style={{ margin: "12px 0" }}>
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span><strong>{p.description}</strong> — {p.installments_total}x de {brl(Number(p.installment_amount))} (total {brl(Number(p.total_amount))}) · {p.category} · {line}{!p.is_active ? " · encerrado" : ""}</span>
+                    {canWrite && p.is_active && deleteButton("installment_plan", p.id, "Excluir plano", () => void deleteInstallmentPlan(p.id))}
                   </div>
                 </div>
               );

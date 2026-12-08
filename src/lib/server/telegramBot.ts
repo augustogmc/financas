@@ -170,14 +170,17 @@ import {
   buildFixFieldKeyboard,
   buildSavedKeyboard,
   buildSavedKeyboardWithKeep,
+  buildSavedPlanKeyboard,
   fieldPrompt,
   isCategoryForExpense,
   parseFixValue,
   savedMessageText,
   savedOneLiner,
+  savedPlanMessageText,
   type ExpenseSaveState,
   type FixPatch,
 } from "../../../telegram-bot/src/saveFix.js";
+import { parseInstallmentMention } from "../../../telegram-bot/src/installments.js";
 import {
   appendRadarLines,
   radarSaveAlerts,
@@ -211,9 +214,11 @@ import {
   completeTelegramRefresh,
   consumeTelegramLinkCode,
   countAiUsageToday,
+  createInstallmentPlan,
   currentMonth,
   deleteExpenseState,
   deleteImportDraft,
+  deleteInstallmentPlan,
   deleteOnboardingState,
   deleteTransaction,
   fetchTelegramLinkByChat,
@@ -724,6 +729,57 @@ async function handleExpenseInput(
     );
     return;
   }
+  // v1.13.0: parcelamento no texto ("comprei geladeira 1200 em 12x").
+  // A contagem é determinística (sem IA); o valor total, a descrição e
+  // a categoria vêm do gasto extraído pelo Gemini. Só despesa parcela.
+  const installments = parsed.expense.type === "despesa" ? parseInstallmentMention(maskedText) : null;
+  if (installments !== null) {
+    const planResult = await runAudited(
+      "create_installment_plan",
+      authHeader(jwt),
+      {
+        description: parsed.expense.description,
+        total_amount: parsed.expense.amount,
+        installments,
+        category: parsed.expense.category,
+        start_date: parsed.expense.date,
+      },
+      {},
+      createInstallmentPlan
+    );
+    if (planResult.status !== 200) {
+      const body = planResult.json as { error?: string };
+      await sendMessage(cfg, chatId, `Não consegui salvar o parcelamento: ${body.error ?? "erro desconhecido"}`);
+      return;
+    }
+    const created = planResult.json as { plan: { id: string }; transactions: { id: string; amount: number }[] };
+    const firstTx = created.transactions[0];
+    const installmentExpense = {
+      ...parsed.expense,
+      amount: firstTx?.amount ?? Math.round((parsed.expense.amount / installments) * 100) / 100,
+    };
+    try {
+      await saveExpenseState(auth.db, auth.userId, chatId, {
+        kind: "saved",
+        transactionId: firstTx?.id ?? "",
+        expense: installmentExpense,
+        createdAtMs: Date.now(),
+        installmentPlanId: created.plan.id,
+        installmentsTotal: installments,
+        installmentTotalAmount: parsed.expense.amount,
+      });
+    } catch (err) {
+      console.error("Falha ao gravar o estado do plano parcelado:", err instanceof Error ? err.message : err);
+    }
+    await sendMessage(
+      cfg,
+      chatId,
+      savedPlanMessageText(installmentExpense, installments, parsed.expense.amount),
+      buildSavedPlanKeyboard()
+    );
+    return;
+  }
+
   const result = await runAudited("add_transaction", authHeader(jwt), parsed.expense as unknown as Record<string, unknown>, {}, addTransaction);
   if (result.status !== 200) {
     const body = result.json as { error?: string };
@@ -1437,8 +1493,25 @@ async function handleSaveFixCallback(
     return;
   }
 
-  // Desfazer: apaga a transação salva.
+  // Desfazer: apaga a transação salva — ou o plano parcelado inteiro
+  // (v1.13.0), quando o estado é de um plano.
   if (data === `${SAVE_FIX_PREFIX}undo`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      const result = await runAudited("delete_installment_plan", authHeader(jwt), { all: true }, { id: state.installmentPlanId }, deleteInstallmentPlan);
+      if (result.status === 404) {
+        await deleteExpenseState(auth.db, auth.userId, chatId);
+        await sendMessage(cfg, chatId, "Não encontrei mais esse plano — pode ter sido excluído no app.");
+        return;
+      }
+      if (result.status !== 200) {
+        const body = result.json as { error?: string };
+        await sendMessage(cfg, chatId, `Não consegui desfazer: ${body.error ?? "erro desconhecido"}`);
+        return;
+      }
+      await deleteExpenseState(auth.db, auth.userId, chatId);
+      await sendMessage(cfg, chatId, "Pronto, desfiz — o plano parcelado foi apagado.");
+      return;
+    }
     const result = await runAudited("delete_transaction", authHeader(jwt), {}, { id: state.transactionId }, deleteTransaction);
     if (result.status === 404) {
       await deleteExpenseState(auth.db, auth.userId, chatId);
@@ -1457,6 +1530,15 @@ async function handleSaveFixCallback(
 
   // Concluir: volta ao resumo do gasto salvo (sai do modo de correção).
   if (data === `${SAVE_FIX_PREFIX}back`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      await sendMessage(
+        cfg,
+        chatId,
+        savedPlanMessageText(state.expense, state.installmentsTotal ?? 0, state.installmentTotalAmount ?? state.expense.amount),
+        buildSavedPlanKeyboard()
+      );
+      return;
+    }
     const back: ExpenseSaveState = {
       kind: "saved",
       transactionId: state.transactionId,
@@ -1468,8 +1550,13 @@ async function handleSaveFixCallback(
     return;
   }
 
-  // Abrir o menu de campos a corrigir.
+  // Abrir o menu de campos a corrigir. Plano parcelado não corrige no
+  // bot (v1.13.0): a correção é no app, na aba Parcelas.
   if (data === `${SAVE_FIX_PREFIX}fix`) {
+    if (state.kind === "saved" && state.installmentPlanId) {
+      await sendMessage(cfg, chatId, "Para corrigir um plano parcelado, edite no app, na aba Parcelas. Por aqui dá para desfazer o plano inteiro.");
+      return;
+    }
     await sendMessage(cfg, chatId, `O que você quer corrigir?\n\n${savedOneLiner(state.expense)}`, buildFixFieldKeyboard());
     return;
   }

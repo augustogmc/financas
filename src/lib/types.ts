@@ -46,6 +46,21 @@ export interface FixedBill {
   created_at: string;
 }
 
+export interface InstallmentPlan {
+  id: string;
+  user_id: string;
+  household_id: string;
+  description: string;
+  category: string;
+  total_amount: number;
+  installments_total: number;
+  installment_amount: number;
+  start_date: string; // YYYY-MM-DD (data da 1ª parcela)
+  is_active: boolean;
+  created_at: string;
+  progress: { current: number; total: number; nextDate: string | null; nextAmount: number | null };
+}
+
 export interface Household {
   id: string;
   name: string;

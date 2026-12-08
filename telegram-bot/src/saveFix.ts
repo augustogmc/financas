@@ -25,6 +25,10 @@ export interface SavedExpenseState {
   transactionId: string;
   expense: ParsedExpense;
   createdAtMs: number;
+  /** v1.13.0: gasto parcelado — o Desfazer apaga o plano inteiro. */
+  installmentPlanId?: string;
+  installmentsTotal?: number;
+  installmentTotalAmount?: number;
 }
 
 export interface FixingExpenseState {
@@ -79,7 +83,11 @@ export function normalizeSaveState(raw: unknown): ExpenseSaveState | null {
   if (!isExpenseLike(o.expense)) return null;
   const createdAtMs = typeof o.createdAtMs === "number" && Number.isFinite(o.createdAtMs) ? o.createdAtMs : Date.now();
   if (o.kind === "saved") {
-    return { kind: "saved", transactionId: o.transactionId, expense: o.expense, createdAtMs };
+    const state: SavedExpenseState = { kind: "saved", transactionId: o.transactionId, expense: o.expense, createdAtMs };
+    if (typeof o.installmentPlanId === "string" && o.installmentPlanId) state.installmentPlanId = o.installmentPlanId;
+    if (typeof o.installmentsTotal === "number" && Number.isInteger(o.installmentsTotal)) state.installmentsTotal = o.installmentsTotal;
+    if (typeof o.installmentTotalAmount === "number" && Number.isFinite(o.installmentTotalAmount)) state.installmentTotalAmount = o.installmentTotalAmount;
+    return state;
   }
   if (o.kind === "fixing" && isFixField(o.field)) {
     return { kind: "fixing", transactionId: o.transactionId, expense: o.expense, field: o.field, createdAtMs };
@@ -104,6 +112,23 @@ export function savedMessageText(expense: ParsedExpense): string {
     `Salvei ✅ — ${savedOneLiner(expense)}\n\n` +
     `Se estiver errado, toque em Corrigir. Se não era para salvar, toque em Desfazer (vale por 30 minutos).`
   );
+}
+
+/**
+ * Mensagem do plano parcelado (v1.13.0): o valor é a parcela mensal e
+ * o total vai entre parênteses. Só há [Desfazer] — corrigir um plano é
+ * no app (editar/excluir as parcelas ou o plano).
+ */
+export function savedPlanMessageText(expense: ParsedExpense, installmentsTotal: number, totalAmount: number): string {
+  return (
+    `Salvei ✅ — ${expense.description} · ${installmentsTotal}x de ${formatBRL(expense.amount)} (total ${formatBRL(totalAmount)}) · ${expense.category} · 1ª parcela ${expense.date}\n\n` +
+    `Se não era para salvar, toque em Desfazer (vale por 30 minutos) — apaga o plano inteiro. Para corrigir, edite no app, na aba Parcelas.`
+  );
+}
+
+/** Teclado do plano parcelado: só desfazer (não há correção de plano no bot). */
+export function buildSavedPlanKeyboard(): InlineButton[][] {
+  return [[{ text: "↩ Desfazer", callback_data: `${SAVE_FIX_PREFIX}undo` }]];
 }
 
 /** Teclado do gasto salvo: corrigir ou desfazer. */

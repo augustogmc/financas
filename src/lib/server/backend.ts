@@ -78,8 +78,14 @@ import { encryptRefreshToken } from "../../../telegram-bot/src/linkCrypto.js";
 import { todayBrasilia } from "../../../telegram-bot/src/parse.js";
 import { dedupeCandidates } from "../../../telegram-bot/src/statement.js";
 import { runFixedBillReminders } from "./fixedBillReminders.js";
+import {
+  formatInstallmentDescription,
+  installmentDates,
+  planProgress,
+  splitAmount,
+} from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.12.0";
+export const BACKEND_VERSION = "1.13.0";
 
 export class HttpError extends Error {
   status: number;
@@ -294,6 +300,16 @@ export const createFixedBillSchema = z.object({
   due_day: z.number().int().min(1).max(31),
   category: z.string().min(1),
 });
+export const createInstallmentPlanSchema = z.object({
+  description: z.string().min(1).max(200),
+  total_amount: z.number().positive(),
+  installments: z.number().int().min(2).max(48),
+  category: z.string().min(1),
+  start_date: z.string().regex(DATE_RE).optional(),
+});
+export const deleteInstallmentPlanSchema = z.object({
+  all: z.boolean().optional(),
+});
 export const updateFixedBillSchema = z
   .object({
     name: z.string().min(1).max(100).optional(),
@@ -380,6 +396,7 @@ export async function runAudited(
 }
 
 function toolEntity(tool: string): string {
+  if (tool.includes("installment")) return "installment_plan";
   if (tool.includes("fixed_bill")) return "fixed_bill";
   if (tool.includes("transaction")) return "transaction";
   if (tool.includes("budget")) return "budget";
@@ -638,6 +655,127 @@ export const markFixedBillPaid: Handler = async (auth, _body, params) => {
 export const remindFixedBills: Handler = async (auth) => {
   const result = await runFixedBillReminders(auth.db, auth.household.id);
   return { entityType: "fixed_bill", entityId: null, result };
+};
+
+// --- Parcelas (v1.13.0) ---------------------------------------------------
+export const listInstallmentPlans: Handler = async (auth) => {
+  const { data, error } = await auth.db
+    .from("installment_plans")
+    .select("*")
+    .eq("household_id", auth.household.id)
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  const today = todayBrasilia();
+  const plans = (data ?? []).map((p) => {
+    const plan = p as {
+      id: string;
+      description: string;
+      category: string;
+      total_amount: number;
+      installments_total: number;
+      installment_amount: number;
+      start_date: string;
+      is_active: boolean;
+    };
+    return { ...plan, progress: planProgress(plan, today) };
+  });
+  return { entityType: "installment_plan", entityId: null, result: plans };
+};
+
+/**
+ * Cria o plano e materializa as N transações (uma por mês). A última
+ * parcela absorve o resto do arredondamento. Se a inserção das
+ * transações falhar, o plano é removido (nada fica pela metade).
+ */
+export const createInstallmentPlan: Handler = async (auth, body) => {
+  requireHouseholdWrite(auth);
+  const input = createInstallmentPlanSchema.parse(body ?? {});
+  if (!isValidCategory("despesa", input.category)) throw httpError(400, "Categoria inválida para despesa.");
+  const startDate = input.start_date ?? todayBrasilia();
+  const amounts = splitAmount(input.total_amount, input.installments);
+  const dates = installmentDates(startDate, input.installments);
+  const { data: plan, error: e1 } = await auth.db
+    .from("installment_plans")
+    .insert({
+      user_id: auth.userId,
+      household_id: auth.household.id,
+      description: input.description.trim(),
+      category: input.category,
+      total_amount: Math.round(input.total_amount * 100) / 100,
+      installments_total: input.installments,
+      installment_amount: amounts[0],
+      start_date: startDate,
+    })
+    .select()
+    .single();
+  if (e1) throw new Error(e1.message);
+  const planId = (plan as { id: string }).id;
+  const rows = amounts.map((amount, i) => ({
+    user_id: auth.userId,
+    household_id: auth.household.id,
+    type: "despesa",
+    description: formatInstallmentDescription(input.description.trim(), i + 1, input.installments),
+    amount,
+    category: input.category,
+    date: dates[i],
+    installment_plan_id: planId,
+    installment_number: i + 1,
+  }));
+  const { data: txs, error: e2 } = await auth.db.from("transactions").insert(rows).select();
+  if (e2) {
+    await auth.db.from("installment_plans").delete().eq("id", planId).eq("household_id", auth.household.id);
+    throw new Error(e2.message);
+  }
+  return {
+    entityType: "installment_plan",
+    entityId: planId,
+    result: { plan, transactions: txs ?? [] },
+  };
+};
+
+/**
+ * Exclui o plano. Por padrão apaga só as parcelas futuras (data > hoje)
+ * e mantém as já vencidas — elas aconteceram — desativando o plano.
+ * Com { all: true } (Desfazer do bot, dentro de 30 min) apaga TODAS as
+ * parcelas e o plano.
+ */
+export const deleteInstallmentPlan: Handler = async (auth, body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const { all } = deleteInstallmentPlanSchema.parse(body ?? {});
+  const { data: plan, error: e1 } = await auth.db
+    .from("installment_plans")
+    .select("id")
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .single();
+  if (e1 || !plan) throw httpError(404, "Plano de parcelamento não encontrado ou não pertence a esta casa.");
+  const today = todayBrasilia();
+  let txQuery = auth.db
+    .from("transactions")
+    .delete({ count: "exact" })
+    .eq("installment_plan_id", id)
+    .eq("household_id", auth.household.id);
+  if (!all) txQuery = txQuery.gt("date", today);
+  const { error: e2, count } = await txQuery;
+  if (e2) throw new Error(e2.message);
+  if (all) {
+    const { error: e3, count: planCount } = await auth.db
+      .from("installment_plans")
+      .delete({ count: "exact" })
+      .eq("id", id)
+      .eq("household_id", auth.household.id);
+    if (e3) throw new Error(e3.message);
+    if (!planCount) throw httpError(404, "Plano de parcelamento não encontrado ou não pertence a esta casa.");
+  } else {
+    const { error: e3 } = await auth.db
+      .from("installment_plans")
+      .update({ is_active: false })
+      .eq("id", id)
+      .eq("household_id", auth.household.id);
+    if (e3) throw new Error(e3.message);
+  }
+  return { entityType: "installment_plan", entityId: id, result: { deleted: id, deletedTransactions: count ?? 0, all: all === true } };
 };
 
 export const addGoal: Handler = async (auth, body) => {
