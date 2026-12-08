@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import { supabase, createEphemeralClient } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
@@ -49,6 +49,7 @@ export default function Dashboard({ email }: { email: string }) {
 
   // Vínculo do Telegram (v1.4): código gerado no app, usado no bot.
   const [linkCode, setLinkCode] = useState("");
+  const [linkPassword, setLinkPassword] = useState("");
   const [linkExpires, setLinkExpires] = useState("");
   const [linkMsg, setLinkMsg] = useState("");
   const [linkLoading, setLinkLoading] = useState(false);
@@ -210,11 +211,26 @@ export default function Dashboard({ email }: { email: string }) {
     else { setCasaMsg("Membro removido."); await loadHousehold(); }
   }
 
-  async function generateLinkCode() {
+  // Vincular Telegram (v1.14.0): o bot ganha uma sessão PRÓPRIA do
+  // Supabase, criada aqui com a senha do app (usada uma só vez, nunca
+  // guardada). Compartilhar a sessão do app matava o vínculo: o Supabase
+  // rotaciona o refresh token a cada renovação, então quando o app
+  // renovava a sessão, a cópia guardada do bot morria — e vice-versa.
+  // O cliente efêmero é descartado após o sign-in; NÃO dar signOut nele,
+  // pois isso revogaria a sessão entregue ao bot.
+  async function generateLinkCode(e?: React.FormEvent) {
+    e?.preventDefault();
     setLinkMsg(""); setLinkCode(""); setLinkLoading(true);
-    const { data: session } = await supabase.auth.getSession();
-    const refreshToken = session.session?.refresh_token;
-    if (!refreshToken) { setLinkMsg("Sessão expirada. Entre de novo e tente outra vez."); setLinkLoading(false); return; }
+    if (!linkPassword) { setLinkMsg("Digite sua senha do app para criar a sessão do bot."); setLinkLoading(false); return; }
+    const botClient = createEphemeralClient();
+    const { data, error } = await botClient.auth.signInWithPassword({ email, password: linkPassword });
+    setLinkPassword("");
+    const refreshToken = data.session?.refresh_token;
+    if (error || !refreshToken) {
+      setLinkMsg(error?.message === "Invalid login credentials" ? "Senha incorreta." : "Não consegui entrar para criar a sessão do bot. Confira a senha e tente de novo.");
+      setLinkLoading(false);
+      return;
+    }
     const res = await apiFetch("/api/telegram/link-code", {
       method: "POST",
       body: JSON.stringify({ refresh_token: refreshToken }),
@@ -770,15 +786,24 @@ export default function Dashboard({ email }: { email: string }) {
         <div className="card">
           <h2>Vincular Telegram</h2>
           <p className="muted">
-            Para usar o bot @Fianceirobot com a sua conta: gere o código abaixo
-            e envie <strong>/vincular CÓDIGO</strong> no bot. O código vale
+            Para usar o bot @Fianceirobot com a sua conta: digite sua senha
+            do app uma vez e gere o código abaixo, depois envie{" "}
+            <strong>/vincular CÓDIGO</strong> no bot. O código vale
             10 minutos e só pode ser usado uma vez. Cada pessoa da casa vincula
             o próprio Telegram com a própria conta — o bot passa a agir como
-            você, com a sua permissão da casa.
+            você, com a sua permissão da casa. A senha só cria uma sessão
+            própria do bot, separada da do app, e não é guardada: é ela que
+            impede o vínculo de cair quando o app renova o login.
           </p>
-          <button onClick={() => void generateLinkCode()} disabled={linkLoading}>
-            {linkLoading ? "Gerando…" : "Gerar código de vínculo"}
-          </button>
+          <form onSubmit={(e) => void generateLinkCode(e)}>
+            <label>Sua senha do app</label>
+            <input type="password" required minLength={6} value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Senha do app" autoComplete="current-password" />
+            <div style={{ marginTop: 12 }}>
+              <button type="submit" disabled={linkLoading}>
+                {linkLoading ? "Gerando…" : "Gerar código de vínculo"}
+              </button>
+            </div>
+          </form>
           {linkMsg && <p>{linkMsg}</p>}
           {linkCode && (
             <>

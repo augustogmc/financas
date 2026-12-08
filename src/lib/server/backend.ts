@@ -85,7 +85,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.13.1";
+export const BACKEND_VERSION = "1.14.0";
 
 export class HttpError extends Error {
   status: number;
@@ -1563,13 +1563,15 @@ export const removeHouseholdMember: Handler = async (auth, body) => {
 
 /**
  * POST /api/telegram/link-code — gera o código de vínculo do Telegram.
- * O front envia o refresh token da sessão atual; o servidor cifra com
- * BOT_LINK_SECRET e grava em telegram_link_codes (só o código volta).
- * O refresh token NUNCA é devolvido, logado ou gravado em claro.
+ * O front envia o refresh token de uma sessão PRÓPRIA do bot (v1.14.0),
+ * criada no app com a senha do usuário num cliente efêmero — nunca o
+ * token da sessão do app, que morria a cada renovação do app. O servidor
+ * cifra com BOT_LINK_SECRET e grava em telegram_link_codes (só o código
+ * volta). O refresh token NUNCA é devolvido, logado ou gravado em claro.
  * NÃO validamos o token com refreshSession aqui de propósito: isso
- * rodaria a rotação do token e derrubaria a sessão do navegador. A
- * confiança vem do JWT da chamada (só o dono da sessão gera o código)
- * e do código em si, que só quem está logado vê.
+ * rodaria a rotação do token e derrubaria a sessão do bot. A confiança
+ * vem do JWT da chamada (só o dono da sessão gera o código) e do código
+ * em si, que só quem está logado vê.
  */
 export async function createTelegramLinkCode(
   authHeader: string | null,
