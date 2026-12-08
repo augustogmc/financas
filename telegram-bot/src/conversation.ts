@@ -99,7 +99,27 @@ export type MonthQuery =
   | { kind: "month_balance" }
   | { kind: "category_spent"; category: string };
 
-const CATEGORIES_NORM = DEFAULT_CATEGORIES.map((name) => ({ name, norm: normalizeText(name) }));
+/** Apelidos que o usuário usa ao perguntar por categoria — ex.:
+ * "quanto gastei no mercado esse mês?" casa com Alimentação, mesmo
+ * que "mercado" não seja o nome da categoria. */
+const CATEGORY_ALIASES: Record<string, string[]> = {
+  "Alimentação": ["mercado", "supermercado", "feira", "padaria", "restaurante", "delivery"],
+  "Moradia": ["aluguel", "condominio", "iptu", "luz", "energia", "agua", "gas", "internet"],
+  "Transporte": ["combustivel", "gasolina", "ipva", "seguro", "carro", "onibus", "metro", "uber", "estacionamento"],
+  "Saúde": ["consulta", "exame", "medicamento", "remedio", "terapia", "dentista", "plano de saude"],
+  "Educação": ["faculdade", "curso", "idioma", "livro", "mensalidade"],
+  "Cuidados pessoais e vestuário": ["roupa", "calcado", "higiene", "cosmetico", "salao", "barbearia", "academia"],
+  "Lazer e entretenimento": ["lazer", "cinema", "show", "viagem", "passeio", "hobby", "streaming", "jogo"],
+  "Tecnologia e assinaturas": ["tecnologia", "celular", "software", "assinatura"],
+  "Impostos e taxas": ["imposto", "taxa", "anuidade"],
+  "Dívidas e financiamentos": ["cartao", "fatura", "emprestimo", "financiamento", "consorcio"],
+  "Diversos": ["presente", "doacao", "pet"],
+};
+
+const CATEGORIES_NORM = DEFAULT_CATEGORIES.map((name) => ({
+  name,
+  norms: [normalizeText(name), ...(CATEGORY_ALIASES[name] ?? [])],
+}));
 
 /**
  * Detecta perguntas sobre o mês atual. Só vale para mensagem curta e
@@ -120,8 +140,8 @@ export function detectQuery(text: string): MonthQuery | null {
   // Categoria primeiro (mais específica): precisa de um verbo de
   // gasto + a categoria + "quanto", "total" ou "mês".
   if (mentionsSpent && (mentionsAmount || mentionsMonth)) {
-    for (const { name, norm } of CATEGORIES_NORM) {
-      if (new RegExp(`\\b${norm}\\b`).test(n)) return { kind: "category_spent", category: name };
+    for (const { name, norms } of CATEGORIES_NORM) {
+      if (norms.some((norm) => new RegExp(`\\b${norm}\\b`).test(n))) return { kind: "category_spent", category: name };
     }
   }
   if (mentionsSpent && (mentionsMonth || mentionsAmount)) return { kind: "month_spent" };

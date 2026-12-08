@@ -21,10 +21,10 @@ const TOTALS: MonthTotals = {
   totalReceitas: 4800,
   totalDespesas: 1234.56,
   byCategory: [
-    { category: "Mercado", total: 500 },
+    { category: "Alimentação", total: 500 },
     { category: "Transporte", total: 300 },
-    { category: "Contas", total: 200 },
-    { category: "Lazer", total: 234.56 },
+    { category: "Moradia", total: 200 },
+    { category: "Lazer e entretenimento", total: 234.56 },
   ],
 };
 const EMPTY: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [] };
@@ -74,7 +74,12 @@ test("pergunta de gasto do mês (caso do teste real: 'quanto gastei esse mês?')
   assert.deepEqual(detectQuery("meus gastos esse mês"), { kind: "month_spent" });
   // v1.8.2: gíria "torrei" também é consulta, não gasto ("Quanto torrei esse mês?")
   assert.deepEqual(detectQuery("quanto torrei esse mês?"), { kind: "month_spent" });
-  assert.deepEqual(detectQuery("quanto torrei com mercado esse mês?"), { kind: "category_spent", category: "Mercado" });
+  assert.deepEqual(detectQuery("quanto torrei com mercado esse mês?"), { kind: "category_spent", category: "Alimentação" });
+  // v1.9.0: apelidos casam com a categoria nova ("mercado" -> Alimentação,
+  // "aluguel" -> Moradia, "streaming" -> Lazer e entretenimento)
+  assert.deepEqual(detectQuery("quanto gastei com aluguel esse mês?"), { kind: "category_spent", category: "Moradia" });
+  assert.deepEqual(detectQuery("quanto gastei com streaming esse mês?"), { kind: "category_spent", category: "Lazer e entretenimento" });
+  assert.deepEqual(detectQuery("quanto gastei com a fatura do cartão esse mês?"), { kind: "category_spent", category: "Dívidas e financiamentos" });
 });
 
 test("pergunta de receita do mês", () => {
@@ -93,7 +98,7 @@ test("pergunta de saldo", () => {
 test("pergunta de gasto por categoria", () => {
   assert.deepEqual(detectQuery("quanto gastei com mercado esse mês?"), {
     kind: "category_spent",
-    category: "Mercado",
+    category: "Alimentação",
   });
   assert.deepEqual(detectQuery("quanto gastei de alimentação esse mês?"), {
     kind: "category_spent",
@@ -102,7 +107,7 @@ test("pergunta de gasto por categoria", () => {
   assert.deepEqual(detectQuery("quanto gastei com saúde?"), { kind: "category_spent", category: "Saúde" });
   assert.deepEqual(detectQuery("gastei com mercado esse mês"), {
     kind: "category_spent",
-    category: "Mercado",
+    category: "Alimentação",
   });
 });
 
@@ -128,9 +133,9 @@ test("resposta de gasto do mês com as 3 maiores categorias", () => {
   const a = formatQueryAnswer({ kind: "month_spent" }, "2026-12", TOTALS);
   // formatBRL usa espaço inquebrável após "R$" — o \s casa com ele.
   assert.match(a, /Em dezembro você gastou R\$\s1\.234,56/);
-  assert.match(a, /Mercado — R\$\s500,00/);
+  assert.match(a, /Alimentação — R\$\s500,00/);
   assert.match(a, /Transporte — R\$\s300,00/);
-  assert.match(a, /Lazer — R\$\s234,56/);
+  assert.match(a, /Lazer e entretenimento — R\$\s234,56/);
   assert.doesNotMatch(a, /Contas/);
 });
 
@@ -167,12 +172,12 @@ test("resposta de gasto por categoria, com e sem lançamentos", () => {
   // Compara com o próprio formatBRL para não depender do espaço
   // inquebrável que o Intl usa após "R$".
   assert.equal(
-    formatQueryAnswer({ kind: "category_spent", category: "Mercado" }, "2026-12", TOTALS),
-    `Em dezembro você gastou ${formatBRL(500)} com Mercado.`
+    formatQueryAnswer({ kind: "category_spent", category: "Alimentação" }, "2026-12", TOTALS),
+    `Em dezembro você gastou ${formatBRL(500)} com Alimentação.`
   );
   assert.equal(
-    formatQueryAnswer({ kind: "category_spent", category: "Lazer" }, "2026-12", EMPTY),
-    "Você ainda não gastou nada com Lazer em dezembro."
+    formatQueryAnswer({ kind: "category_spent", category: "Lazer e entretenimento" }, "2026-12", EMPTY),
+    "Você ainda não gastou nada com Lazer e entretenimento em dezembro."
   );
 });
 

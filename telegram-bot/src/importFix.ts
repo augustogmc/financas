@@ -18,10 +18,11 @@ export interface MissingFix {
 export const IMPORT_FIX_PREFIX = "imp_fix:";
 
 /** Um item precisa de categoria quando a flag está marcada ou quando a
- * categoria é "Outros" sem escolha explícita do usuário (rascunhos
- * antigos não têm a flag — o valor "Outros" denuncia o fallback). */
+ * categoria é um genérico ("Outros"/"Diversos") sem escolha explícita do
+ * usuário (rascunhos antigos não têm a flag — o valor genérico denuncia
+ * o fallback). */
 export function txNeedsCategory(tx: ParsedExpense): boolean {
-  return tx.needsCategory ?? tx.category === "Outros";
+  return tx.needsCategory ?? (tx.category === "Outros" || tx.category === "Diversos");
 }
 
 /** Um item precisa de tipo quando a flag está marcada. */
@@ -52,10 +53,10 @@ export type ImportFix =
 
 /**
  * Aplica UMA correção e devolve uma NOVA lista (não muta a original).
- * - categoria: grava a escolha e limpa a flag (inclusive "Outros",
+ * - categoria: grava a escolha e limpa a flag (inclusive o genérico,
  *   que aqui é escolha explícita do usuário, não fallback).
  * - tipo: grava o tipo e limpa a flag; a categoria é revalidada para
- *   o novo tipo — se não servir, volta para "Outros" com a flag.
+ *   o novo tipo — se não servir, volta para o genérico do tipo com a flag.
  * Devolve null quando o índice é inválido ou a escolha não serve
  * (ex.: categoria que não existe para o tipo do item).
  */
@@ -75,7 +76,7 @@ export function applyFix(
     next.type = fix.type;
     next.needsType = false;
     if (!isValidCategory(fix.type, next.category)) {
-      next.category = "Outros";
+      next.category = fix.type === "receita" ? "Outros" : "Diversos";
       next.needsCategory = true;
     }
   }

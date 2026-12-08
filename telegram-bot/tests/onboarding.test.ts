@@ -149,17 +149,17 @@ test("texto em passo de botões não vira gasto", () => {
 
 test("categorias com limite na casa não aparecem no teclado", () => {
   const s = startOnboardingState();
-  const ctx: OnboardingContext = { income: null, budgets: [{ category: "Mercado", monthly_limit: 800 }], goals: [] };
+  const ctx: OnboardingContext = { income: null, budgets: [{ category: "Alimentação", monthly_limit: 800 }], goals: [] };
   const rendered = renderOnboardingStep({ ...s, step: "fixed_costs" }, ctx, TODAY);
-  assert.match(rendered.text, /Mercado R\$ 800,00/);
+  assert.match(rendered.text, /Alimentação R\$ 800,00/);
   const labels = (rendered.keyboard ?? []).flat().map((b) => b.text);
-  assert.ok(!labels.some((t) => t.includes("Mercado")));
+  assert.ok(!labels.some((t) => t.includes("Alimentação")));
   assert.ok(labels.some((t) => t.includes("Moradia")));
 });
 
 test("todas as categorias com limite avançam sozinhas para a meta", () => {
   const s = startOnboardingState();
-  const cats = ["Moradia", "Contas", "Mercado", "Transporte", "Saúde", "Educação", "Assinaturas", "Lazer", "Outros"];
+  const cats = ["Moradia", "Alimentação", "Transporte", "Saúde", "Educação", "Tecnologia e assinaturas", "Lazer e entretenimento", "Impostos e taxas", "Dívidas e financiamentos", "Diversos"];
   const ctx: OnboardingContext = { income: null, budgets: cats.map((category) => ({ category, monthly_limit: 100 })), goals: [] };
   const rendered = renderOnboardingStep({ ...s, step: "fixed_costs" }, ctx, TODAY);
   assert.equal(rendered.state.step, "goal_kind");
@@ -170,14 +170,14 @@ test("categoria marcada mostra ✓ e o valor pode ser alterado", () => {
   let s = startOnboardingState();
   let r = applyOnboardingText(s, "5000");
   s = r.state;
-  let c = applyOnboardingCallback(s, "ob:cat:Contas", { canWrite: true, ctx: null });
+  let c = applyOnboardingCallback(s, "ob:cat:Moradia", { canWrite: true, ctx: null });
   s = c.state!;
   r = applyOnboardingText(s, "150");
   s = r.state;
-  assert.equal(s.data.fixedCosts.Contas, 150);
+  assert.equal(s.data.fixedCosts.Moradia, 150);
   const rendered = renderOnboardingStep(s, EMPTY_CTX, TODAY);
   const labels = (rendered.keyboard ?? []).flat().map((b) => b.text);
-  assert.ok(labels.some((t) => t === "✓ Contas"));
+  assert.ok(labels.some((t) => t === "✓ Moradia"));
 });
 
 // --- Meta -------------------------------------------------------------------
@@ -255,7 +255,7 @@ test("quem só consulta não faz onboarding", () => {
 test("já configurado: Começar oferece refazer ou sair", () => {
   const ctx: OnboardingContext = {
     income: 5000,
-    budgets: [{ category: "Mercado", monthly_limit: 800 }],
+    budgets: [{ category: "Alimentação", monthly_limit: 800 }],
     goals: [{ title: "Reserva de emergência", target_amount: 10000 }],
   };
   assert.equal(isFullyConfigured(ctx), true);

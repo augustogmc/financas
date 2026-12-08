@@ -14,9 +14,9 @@ import {
 import type { ParsedExpense } from "../src/parse.js";
 
 const base: ParsedExpense[] = [
-  { type: "despesa", description: "Mercado", amount: 45.9, category: "Mercado", date: "2026-12-06" },
-  { type: "despesa", description: "Pix sem tipo", amount: 99, category: "Mercado", date: "2026-12-06", needsType: true },
-  { type: "despesa", description: "Sem categoria", amount: 20, category: "Outros", date: "2026-12-06", needsCategory: true },
+  { type: "despesa", description: "Mercado", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
+  { type: "despesa", description: "Pix sem tipo", amount: 99, category: "Alimentação", date: "2026-12-06", needsType: true },
+  { type: "despesa", description: "Sem categoria", amount: 20, category: "Diversos", date: "2026-12-06", needsCategory: true },
   { type: "receita", description: "Salário", amount: 3500, category: "Salário", date: "2026-12-08" },
 ];
 
@@ -31,24 +31,25 @@ test("missingFixes lista tipo e categoria com o índice", () => {
 test("txNeedsCategory: flag, 'Outros' sem flag e escolha explícita", () => {
   assert.equal(txNeedsCategory(base[2]), true);
   assert.equal(txNeedsCategory({ ...base[0], category: "Outros" }), true);
+  assert.equal(txNeedsCategory({ ...base[0], category: "Diversos" }), true);
   assert.equal(txNeedsCategory({ ...base[0], category: "Outros", needsCategory: false }), false);
   assert.equal(txNeedsType(base[1]), true);
   assert.equal(txNeedsType(base[0]), false);
 });
 
-test("applyFix define a categoria e limpa a flag (inclusive manter Outros)", () => {
-  const fixed = applyFix(base, 2, { kind: "category", category: "Contas" });
+test("applyFix define a categoria e limpa a flag (inclusive manter Diversos)", () => {
+  const fixed = applyFix(base, 2, { kind: "category", category: "Moradia" });
   assert.ok(fixed);
-  assert.equal(fixed[2].category, "Contas");
+  assert.equal(fixed[2].category, "Moradia");
   assert.equal(fixed[2].needsCategory, false);
-  assert.equal(base[2].category, "Outros"); // não muta a original
-  const keep = applyFix(base, 2, { kind: "category", category: "Outros" });
+  assert.equal(base[2].category, "Diversos"); // não muta a original
+  const keep = applyFix(base, 2, { kind: "category", category: "Diversos" });
   assert.ok(keep);
   assert.equal(keep[2].needsCategory, false);
 });
 
 test("applyFix define o tipo e revalida a categoria", () => {
-  // "Mercado" não é categoria de receita: vira "Outros" com flag.
+  // "Alimentação" não é categoria de receita: vira "Outros" com flag.
   const fixed = applyFix(base, 1, { kind: "type", type: "receita" });
   assert.ok(fixed);
   assert.equal(fixed[1].type, "receita");
@@ -87,13 +88,13 @@ test("buildImportKeyboard: sem [Importar tudo] enquanto falta informação", () 
 test("buildCategoryKeyboard lista as categorias do tipo com voltar", () => {
   const kb = buildCategoryKeyboard(2, "despesa");
   const flat = kb.flat();
-  assert.ok(flat.some((b) => b.text === "Mercado" && b.callback_data === "imp_fix:setcat:2:Mercado"));
-  assert.ok(flat.some((b) => b.text === "Outros" && b.callback_data === "imp_fix:setcat:2:Outros"));
+  assert.ok(flat.some((b) => b.text === "Alimentação" && b.callback_data === "imp_fix:setcat:2:Alimentação"));
+  assert.ok(flat.some((b) => b.text === "Diversos" && b.callback_data === "imp_fix:setcat:2:Diversos"));
   assert.ok(!flat.some((b) => b.text === "Salário"));
   assert.ok(flat.some((b) => b.callback_data === "imp_fix:back"));
   const income = buildCategoryKeyboard(0, "receita").flat();
   assert.ok(income.some((b) => b.text === "Salário"));
-  assert.ok(!income.some((b) => b.text === "Mercado"));
+  assert.ok(!income.some((b) => b.text === "Alimentação"));
 });
 
 test("buildTypeKeyboard oferece receita e despesa com voltar", () => {

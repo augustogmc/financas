@@ -74,14 +74,15 @@ export interface SavePayload {
 /** Categorias de custo fixo oferecidas no onboarding (lista do briefing). */
 export const FIXED_COST_CATEGORIES = [
   "Moradia",
-  "Contas",
-  "Mercado",
+  "Alimentação",
   "Transporte",
   "Saúde",
   "Educação",
-  "Assinaturas",
-  "Lazer",
-  "Outros",
+  "Tecnologia e assinaturas",
+  "Lazer e entretenimento",
+  "Impostos e taxas",
+  "Dívidas e financiamentos",
+  "Diversos",
 ] as const;
 
 export const GOAL_KINDS = [

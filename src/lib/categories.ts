@@ -1,14 +1,15 @@
 export const DEFAULT_CATEGORIES = [
   "Moradia",
   "Alimentação",
-  "Mercado",
   "Transporte",
   "Saúde",
-  "Lazer",
   "Educação",
-  "Assinaturas",
-  "Contas",
-  "Outros",
+  "Cuidados pessoais e vestuário",
+  "Lazer e entretenimento",
+  "Tecnologia e assinaturas",
+  "Impostos e taxas",
+  "Dívidas e financiamentos",
+  "Diversos",
 ] as const;
 
 export const INCOME_CATEGORIES = ["Salário", "Freelance", "Vendas", "Outros"] as const;

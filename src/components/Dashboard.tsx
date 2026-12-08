@@ -233,7 +233,7 @@ export default function Dashboard({ email }: { email: string }) {
     e.preventDefault();
     const amount = Number(fAmount.replace(",", "."));
     if (!fDesc.trim() || !(amount > 0)) { setError("Informe descrição e um valor maior que zero."); return; }
-    const category = fCategory === "__custom" ? fCustomCategory.trim() || "Outros" : fCategory;
+    const category = fCategory === "__custom" ? fCustomCategory.trim() || (fType === "receita" ? "Outros" : "Diversos") : fCategory;
     const { data: session } = await supabase.auth.getSession();
     const userId = session.session?.user.id;
     if (!userId || !household) { router.push("/login"); return; }

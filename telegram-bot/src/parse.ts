@@ -11,7 +11,7 @@ export interface ParsedExpense {
   date: string; // YYYY-MM-DD
   /** v1.6.3 (só extrato): a IA não deixou claro o tipo — o usuário define antes de importar. */
   needsType?: boolean;
-  /** v1.6.3 (só extrato): a categoria ficou "Outros" — o usuário define antes de importar. */
+  /** v1.6.3 (só extrato): a categoria ficou no genérico do tipo — o usuário define antes de importar. */
   needsCategory?: boolean;
 }
 
@@ -44,7 +44,8 @@ function validDate(value: unknown): string | null {
 /**
  * Valida o JSON devolvido pelo Gemini. Aceita objeto ou string com um
  * {...} embutido (o modelo às vezes devolve texto ao redor do JSON).
- * Categoria fora das listas do app vira "Outros"; data ausente/inválida
+ * Categoria fora das listas do app vira o genérico do tipo ("Diversos"
+ * para despesa, "Outros" para receita); data ausente/inválida
  * vira hoje. Devolve erro legível quando não dá para extrair o valor.
  */
 export type ParseExpenseError = { error: string; code: "no_value" | "invalid" };
@@ -79,7 +80,8 @@ export function parseExpenseJson(input: unknown): { expense: ParsedExpense } | P
     ? o.description.trim().slice(0, 200)
     : type === "receita" ? "Receita" : "Gasto";
   const rawCategory = typeof o.category === "string" ? o.category.trim() : "";
-  const category = isValidCategory(type, rawCategory) ? rawCategory : "Outros";
+  const fallback = type === "receita" ? "Outros" : "Diversos";
+  const category = isValidCategory(type, rawCategory) ? rawCategory : fallback;
   const date = validDate(o.date) ?? todayBrasilia();
 
   return { expense: { type, description, amount: Math.round(amount * 100) / 100, category, date } };
@@ -139,8 +141,8 @@ export function parseAmount(input: string): number | null {
  * - item sem tipo claro -> mantido com `needsType` (o usuário define
  *   [Receita]/[Despesa] antes de importar; o tipo "despesa" é só um
  *   placeholder de exibição até lá);
- * - categoria inválida ou "Outros" -> mantido com `needsCategory`
- *   (o usuário escolhe a categoria antes de importar).
+ * - categoria inválida ou genérica ("Outros"/"Diversos") -> mantido com
+ *   `needsCategory` (o usuário escolhe a categoria antes de importar).
  * Data ausente/inválida vira hoje, como no gasto único.
  * Só há `{ error }` quando o JSON em si não dá para ler.
  */
@@ -189,7 +191,7 @@ function parseStatementItem(item: unknown): ParsedExpense | null {
     : type === "receita" ? "Receita" : "Gasto";
   const rawCategory = typeof o.category === "string" ? o.category.trim() : "";
   const needsCategory = rawCategory === "Outros" || !isValidCategory(type, rawCategory);
-  const category = needsCategory ? "Outros" : rawCategory;
+  const category = needsCategory ? (type === "receita" ? "Outros" : "Diversos") : rawCategory;
   const date = validDate(o.date) ?? todayBrasilia();
   const expense: ParsedExpense = {
     type,

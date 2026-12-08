@@ -71,7 +71,7 @@ test("ofxToLines extrai blocos STMTTRN", () => {
 test("parseStatementJson valida a lista e descarta itens inválidos", () => {
   const r = parseStatementJson({
     transactions: [
-      { type: "despesa", description: "Mercado", amount: 45.9, category: "Mercado", date: "2026-12-06" },
+      { type: "despesa", description: "Mercado", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
       { type: "receita", description: "Salário", amount: 3500, category: "Salário", date: "2026-12-08" },
       { type: "despesa", description: "Sem valor", amount: 0, category: "Outros", date: "2026-12-08" },
     ],
@@ -92,7 +92,7 @@ test("parseStatementJson sem lançamentos devolve lista vazia (não erro)", () =
 test("parseStatementJson marca o que falta: tipo e categoria", () => {
   const r = parseStatementJson({
     transactions: [
-      { description: "Pix sem tipo", amount: 99, category: "Mercado", date: "2026-12-06" },
+      { description: "Pix sem tipo", amount: 99, category: "Alimentação", date: "2026-12-06" },
       { type: "despesa", description: "Sem categoria", amount: 20, category: "QualquerCoisa", date: "2026-12-06" },
       { type: "despesa", description: "Outros explícito", amount: 10, category: "Outros", date: "2026-12-06" },
       { type: "despesa", description: "Ok", amount: 30, category: "Transporte", date: "2026-12-06" },
@@ -104,7 +104,7 @@ test("parseStatementJson marca o que falta: tipo e categoria", () => {
   assert.equal(r.transactions[0].needsType, true);
   assert.equal(r.transactions[0].needsCategory, undefined);
   assert.equal(r.transactions[1].needsCategory, true);
-  assert.equal(r.transactions[1].category, "Outros");
+  assert.equal(r.transactions[1].category, "Diversos");
   assert.equal(r.transactions[2].needsCategory, true);
   assert.equal(r.transactions[3].needsCategory, undefined);
   assert.equal(r.transactions[3].needsType, undefined);
@@ -113,8 +113,8 @@ test("parseStatementJson marca o que falta: tipo e categoria", () => {
 test("dedupeCandidates separa novos de duplicados", () => {
   const existing = [{ date: "2026-12-06", amount: 45.9, description: "Supermercado Exemplo" }];
   const candidates = [
-    { type: "despesa" as const, description: "Supermercado Exemplo", amount: 45.9, category: "Mercado", date: "2026-12-06" },
-    { type: "despesa" as const, description: "supermercado  exemplo", amount: 45.9, category: "Mercado", date: "2026-12-06" },
+    { type: "despesa" as const, description: "Supermercado Exemplo", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
+    { type: "despesa" as const, description: "supermercado  exemplo", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
     { type: "despesa" as const, description: "Uber", amount: 22.5, category: "Transporte", date: "2026-12-07" },
   ];
   const { unique, duplicates } = dedupeCandidates(candidates, existing);
@@ -126,7 +126,7 @@ test("dedupeCandidates separa novos de duplicados", () => {
 test("formatImportSummary mostra totais e limita a lista", () => {
   const tx = [
     { type: "receita" as const, description: "Salário", amount: 3500, category: "Salário", date: "2026-12-08" },
-    { type: "despesa" as const, description: "Mercado", amount: 45.9, category: "Mercado", date: "2026-12-06" },
+    { type: "despesa" as const, description: "Mercado", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
   ];
   const s = formatImportSummary(tx).replace(/ /g, " "); // Intl usa espaço inquebrável após R$
   assert.ok(s.includes("2 lançamento(s)"));
@@ -216,9 +216,9 @@ test("classifyTextMessage: foto de cupom (texto do OCR) continua gasto único", 
 // --- Resumo detalhado (v1.6.3) ------------------------------------------------
 test("formatImportSummaryDetailed mostra descartados e falta de informação", () => {
   const tx = [
-    { type: "despesa" as const, description: "Mercado", amount: 45.9, category: "Mercado", date: "2026-12-06" },
-    { type: "despesa" as const, description: "Pix sem tipo", amount: 99, category: "Mercado", date: "2026-12-06", needsType: true },
-    { type: "despesa" as const, description: "Sem categoria", amount: 20, category: "Outros", date: "2026-12-06", needsCategory: true },
+    { type: "despesa" as const, description: "Mercado", amount: 45.9, category: "Alimentação", date: "2026-12-06" },
+    { type: "despesa" as const, description: "Pix sem tipo", amount: 99, category: "Alimentação", date: "2026-12-06", needsType: true },
+    { type: "despesa" as const, description: "Sem categoria", amount: 20, category: "Diversos", date: "2026-12-06", needsCategory: true },
   ];
   const s = formatImportSummaryDetailed(tx, 2).replace(/ /g, " ");
   assert.ok(s.includes("3 lançamento(s)"));

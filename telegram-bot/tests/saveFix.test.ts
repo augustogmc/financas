@@ -52,9 +52,9 @@ test("buildSavedKeyboard e buildFixFieldKeyboard usam o prefixo sv:", () => {
   assert.ok(fields.includes("sv:field:date"));
   assert.ok(fields.includes("sv:back"));
   const cats = buildFixCategoryKeyboard("despesa").flat();
-  assert.ok(cats.some((b) => b.callback_data === "sv:setcat:Mercado"));
+  assert.ok(cats.some((b) => b.callback_data === "sv:setcat:Alimentação"));
   assert.ok(cats.some((b) => b.callback_data === "sv:fix"));
-  assert.ok(!buildFixCategoryKeyboard("receita").flat().some((b) => b.callback_data === "sv:setcat:Mercado"));
+  assert.ok(!buildFixCategoryKeyboard("receita").flat().some((b) => b.callback_data === "sv:setcat:Alimentação"));
 });
 
 test("normalizeSaveState aceita saved/fixing e rejeita o formato antigo", () => {
@@ -97,16 +97,16 @@ test("parseFixValue: descrição e data", () => {
 });
 
 test("applyFixPatch devolve novo objeto sem mutar o original", () => {
-  const next = applyFixPatch(expense, { amount: 45, category: "Mercado" });
+  const next = applyFixPatch(expense, { amount: 45, category: "Alimentação" });
   assert.equal(next.amount, 45);
-  assert.equal(next.category, "Mercado");
+  assert.equal(next.category, "Alimentação");
   assert.equal(next.description, "Carro");
   assert.equal(expense.amount, 100000);
   assert.notEqual(next, expense);
 });
 
 test("isCategoryForExpense valida a categoria para o tipo", () => {
-  assert.equal(isCategoryForExpense(expense, "Mercado"), true);
+  assert.equal(isCategoryForExpense(expense, "Alimentação"), true);
   assert.equal(isCategoryForExpense(expense, "Salário"), false);
   assert.equal(isCategoryForExpense({ ...expense, type: "receita" }, "Salário"), true);
 });

@@ -348,13 +348,13 @@ export function formatImportSummaryDetailed(
   }
   const missing = transactions
     .map((t, i) => ({ t, i }))
-    .filter(({ t }) => t.needsType || t.needsCategory || t.category === "Outros");
+    .filter(({ t }) => t.needsType || t.needsCategory || t.category === "Outros" || t.category === "Diversos");
   if (missing.length > 0) {
     text += `\n\n⚠️ Falta informação:`;
     for (const { t, i } of missing) {
       const what = [
         ...(t.needsType ? ["o tipo"] : []),
-        ...(t.needsCategory || t.category === "Outros" ? ["a categoria"] : []),
+        ...(t.needsCategory || t.category === "Outros" || t.category === "Diversos" ? ["a categoria"] : []),
       ].join(" e ");
       text += `\n${i + 1}. ${t.date} — ${brl.format(t.amount)} ${t.description} (falta ${what})`;
     }

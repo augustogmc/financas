@@ -130,7 +130,7 @@ function fakeDb(table: FakePendingTable): SupabaseClient {
   return { from } as unknown as SupabaseClient;
 }
 
-function expense(description: string, amount: number, category = "Mercado"): ParsedExpense {
+function expense(description: string, amount: number, category = "Alimentação"): ParsedExpense {
   return { type: "despesa", description, amount, category, date: "2026-12-07" };
 }
 
@@ -197,7 +197,7 @@ test("BUG 2: gasto novo substitui estado de correção pendente; desfazer vale p
   const b: ExpenseSaveState = {
     kind: "saved",
     transactionId: "tx-35",
-    expense: expense("Outros", 35, "Outros"),
+    expense: expense("Outros", 35, "Diversos"),
     createdAtMs: Date.now(),
   };
   await saveExpenseState(db, USER, CHAT, b);
@@ -271,7 +271,7 @@ test("reprodução exata da bateria de 07/12/2026", async () => {
   await saveExpenseState(db, USER, CHAT, {
     kind: "saved",
     transactionId: "tx-35",
-    expense: expense("Outros", 35, "Outros"),
+    expense: expense("Outros", 35, "Diversos"),
     createdAtMs: now,
   });
   const latest = await getExpenseState(db, USER, CHAT);
