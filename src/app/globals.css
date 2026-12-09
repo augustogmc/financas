@@ -9,9 +9,12 @@
 html[data-theme="light"] { color-scheme: light; --bg:#faf9f7; --card:#ffffff; --text:#1c1e21; --muted:#6b7280; --border:#e7e2da; --green:#15803d; --red:#b91c1c; --accent:#059669; --on-accent:#ffffff; --input:#ffffff; --danger:#dc2626; --track:#e5e7eb; --receipt:#fffdf5; --ghost-bg:#ffffff; --placeholder:#6b7280; }
 * { box-sizing: border-box; }
 body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+/* v1.29.0 — sem rolagem horizontal da página: `clip` (e não `hidden`)
+   para não quebrar o `position: sticky` da barra superior no mobile. */
+html, body { overflow-x: clip; }
 a { color: var(--accent); }
-main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
-.card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin:12px 0; }
+main { max-width: 960px; margin: 0 auto 0 248px; padding: 24px 16px 64px; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin:12px 0; overflow-x: auto; }
 .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
 .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px; }
 .stat b { font-size: 1.4rem; display:block; }
@@ -46,6 +49,30 @@ input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1;
 .tabs button { display: inline-flex; align-items: center; gap: 6px; }
 .btn-ic { display: inline-flex; align-items: center; gap: 6px; }
 .ic { vertical-align: -3px; }
+/* v1.29.0 — sidebar responsiva com menu sanduíche no mobile.
+   Ponto de quebra: 900px. Desktop: sidebar fixa à esquerda (248px)
+   com marca, navegação vertical e rodapé (e-mail, tema, Sair);
+   o conteúdo fica à direita dela. Mobile: a sidebar vira drawer
+   fora da tela (translateX) com overlay; a barra superior fina
+   traz o botão sanduíche. Os temas e ícones não mudam. */
+.shell { min-height: 100vh; }
+.sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: 248px; background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; z-index: 30; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 4px 8px 16px; font-size: 1.05rem; }
+.brand svg { color: var(--accent); flex: none; }
+.sidebar .tabs { flex-direction: column; align-items: stretch; margin: 0; flex: 1; overflow-y: auto; }
+.sidebar .tabs button { justify-content: flex-start; width: 100%; }
+.sidebar-footer { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.sidebar-email { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar { display: none; }
+.overlay { display: none; }
+.icon-btn { padding: 8px; line-height: 0; }
+@media (max-width: 899px) {
+  .topbar { display: flex; align-items: center; gap: 12px; position: sticky; top: 0; z-index: 40; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; }
+  .sidebar { transform: translateX(-102%); transition: transform .25s ease; }
+  .sidebar.open { transform: translateX(0); }
+  .overlay { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 20; }
+  main { margin-left: 0; }
+}
 table { width:100%; border-collapse: collapse; }
 td, th { padding:8px 4px; border-bottom:1px solid var(--border); text-align:left; font-size:.95rem; }
 @media (max-width: 600px) { .stat b { font-size: 1.15rem; } }

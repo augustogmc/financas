@@ -7,7 +7,7 @@ import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/li
 import { computeGoalProgress, formatDateBr, goalProgressDetail } from "../../telegram-bot/src/goalProgress.js";
 import { formatMonthlyReport, type MonthlyReport } from "../../telegram-bot/src/monthlyReport.js";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
-import { ArrowLeftRight, Calculator, CalendarClock, Check, CheckCircle2, Circle, CreditCard, Download, KeyRound, LayoutDashboard, Link2, Moon, Plus, Save, ScrollText, Sun, Target, UserCog, Users, Wallet, X, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Calculator, CalendarClock, Check, CheckCircle2, Circle, CreditCard, Download, KeyRound, LayoutDashboard, Link2, Menu, Moon, PiggyBank, Plus, Save, ScrollText, Sun, Target, UserCog, Users, Wallet, X, type LucideIcon } from "lucide-react";
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
 
@@ -107,6 +107,16 @@ export default function Dashboard({ email }: { email: string }) {
     document.documentElement.setAttribute("data-theme", next);
     try { localStorage.setItem("financas-theme", next); } catch { /* sem storage: a troca vale só nesta sessão */ }
   }
+  // Menu mobile (v1.29.0): no desktop a sidebar é fixa e sempre visível;
+  // no mobile (<900px) ela vira drawer, aberto pelo sanduíche e fechado
+  // pelo overlay, por toque numa aba, pelo sanduíche de novo ou por Escape.
+  const [menuAberto, setMenuAberto] = useState(false);
+  useEffect(() => {
+    if (!menuAberto) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuAberto(false); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [menuAberto]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -785,29 +795,36 @@ export default function Dashboard({ email }: { email: string }) {
   );
 
   return (
-    <main>
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <div><h1 style={{ margin: 0 }}>Gerenciamento Financeiro</h1><p className="muted" style={{ margin: "4px 0" }}>{email}</p></div>
-        <div className="row">
-          <button className="ghost btn-ic" onClick={toggleTheme}>{theme === "dark" ? <><Sun size={16} /> Claro</> : <><Moon size={16} /> Escuro</>}</button>
-          <button className="ghost" onClick={signOut}>Sair</button>
+    <div className="shell">
+      <div className="topbar">
+        <button className="ghost icon-btn" aria-label="Abrir menu" aria-expanded={menuAberto} onClick={() => setMenuAberto(!menuAberto)}><Menu size={20} /></button>
+        <strong>Gerenciamento Financeiro</strong>
+      </div>
+      {menuAberto && <div className="overlay" onClick={() => setMenuAberto(false)} />}
+      <aside className={`sidebar${menuAberto ? " open" : ""}`}>
+        <div className="brand"><PiggyBank size={22} /> <span>Gerenciamento Financeiro</span></div>
+        <nav className="tabs">
+          {TAB_META.map(({ id, label, Icon }) => (
+            <button key={id} className={tab === id ? "active" : ""} onClick={() => { setTab(id); setMenuAberto(false); }}>
+              <Icon size={17} /> {label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-footer">
+          <p className="muted sidebar-email">{email}</p>
+          <div className="row">
+            <button className="ghost btn-ic" onClick={toggleTheme}>{theme === "dark" ? <><Sun size={16} /> Claro</> : <><Moon size={16} /> Escuro</>}</button>
+            <button className="ghost" onClick={signOut}>Sair</button>
+          </div>
         </div>
-      </div>
-
-      <div className="row card">
-        <button className="ghost" onClick={() => setMonth(addMonths(month, -1))}>‹ Mês anterior</button>
-        <strong>{monthLabel(month)}</strong>
-        <button className="ghost" onClick={() => setMonth(addMonths(month, 1))}>Próximo mês ›</button>
-        <button className="ghost" onClick={() => setMonth(monthKey(new Date()))}>Mês atual</button>
-      </div>
-
-      <nav className="tabs">
-        {TAB_META.map(({ id, label, Icon }) => (
-          <button key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
-            <Icon size={17} /> {label}
-          </button>
-        ))}
-      </nav>
+      </aside>
+      <main>
+        <div className="row card">
+          <button className="ghost" onClick={() => setMonth(addMonths(month, -1))}>‹ Mês anterior</button>
+          <strong>{monthLabel(month)}</strong>
+          <button className="ghost" onClick={() => setMonth(addMonths(month, 1))}>Próximo mês ›</button>
+          <button className="ghost" onClick={() => setMonth(monthKey(new Date()))}>Mês atual</button>
+        </div>
 
       {error && <p className="neg">{error}</p>}
       {loading && <p>Carregando…</p>}
@@ -1472,7 +1489,8 @@ export default function Dashboard({ email }: { email: string }) {
           )}
         </div>
       )}
-    </main>
+      </main>
+    </div>
   );
 }
 
