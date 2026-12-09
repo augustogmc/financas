@@ -156,10 +156,12 @@ import {
 import {
   detectQuery,
   detectSmallTalk,
+  detectSplitRequest,
   formatQueryAnswer,
   humanFallbackText,
   missingValueText,
   smallTalkText,
+  splitRequestText,
   type MonthQuery,
   type MonthTotals,
 } from "../../../telegram-bot/src/conversation.js";
@@ -2024,6 +2026,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       const query = detectQuery(msg.text);
       if (query) {
         await handleMonthQuery(cfg, auth, chatId, query);
+        return;
+      }
+      // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
+      if (detectSplitRequest(msg.text)) {
+        await sendMessage(cfg, chatId, splitRequestText());
         return;
       }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor

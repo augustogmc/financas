@@ -43,10 +43,12 @@ import { anonymizeText, buildExpenseContents } from "./anonymize.js";
 import {
   detectQuery,
   detectSmallTalk,
+  detectSplitRequest,
   formatQueryAnswer,
   humanFallbackText,
   missingValueText,
   smallTalkText,
+  splitRequestText,
   type MonthQuery,
   type MonthTotals,
 } from "./conversation.js";
@@ -1465,6 +1467,11 @@ bot.on("message", async (msg) => {
       const query = detectQuery(msg.text);
       if (query) {
         await handleMonthQuery(msg.chat.id, query);
+        return;
+      }
+      // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
+      if (detectSplitRequest(msg.text)) {
+        await bot.sendMessage(msg.chat.id, splitRequestText());
         return;
       }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor

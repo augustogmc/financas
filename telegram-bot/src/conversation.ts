@@ -410,3 +410,18 @@ export function humanFallbackText(): string {
 export function missingValueText(): string {
   return "Faltou o valor — quanto foi esse gasto?";
 }
+
+// --- Dividir transação (v1.21.0) ---------------------------------------------
+// Dividir precisa de um formulário com várias partes e valores — não cabe
+// numa mensagem de texto. O bot só orienta: a divisão é no app, na aba
+// Lançamentos. Detectado antes do fluxo de gasto, para "divide esse
+// gasto" não virar um lançamento novo nem cair no fallback.
+/** "divide esse gasto", "dividir o mercado em duas categorias", "quero dividir essa despesa". */
+export function detectSplitRequest(text: string): boolean {
+  const n = normalizeText(text);
+  return /\bdivid(ir|a|o|e|indo|iu|ida)?\b|\bdivisao\b/.test(n);
+}
+
+export function splitRequestText(): string {
+  return "Dividir um lançamento é no app, na aba Lançamentos: abra a despesa e toque em Dividir. Por aqui eu só consigo lançar gastos inteiros.";
+}

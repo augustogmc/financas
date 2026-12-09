@@ -168,6 +168,54 @@ export default function Dashboard({ email }: { email: string }) {
   // desarma a anterior.
   type PendingDelete = { kind: "transaction" | "budget" | "goal" | "member" | "fixed_bill" | "installment_plan"; id: string };
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+
+  // Dividir transação (v1.21.0): formulário inline na aba Lançamentos.
+  // splitTx é a despesa sendo dividida; cada parte tem categoria e
+  // valor em texto (aceita vírgula, como os outros formulários).
+  type SplitPartForm = { category: string; amount: string };
+  const [splitTx, setSplitTx] = useState<Transaction | null>(null);
+  const [splitParts, setSplitParts] = useState<SplitPartForm[]>([]);
+  const [splitMsg, setSplitMsg] = useState("");
+  const [splitLoading, setSplitLoading] = useState(false);
+  // Soma das partes em centavos — o servidor valida de novo; aqui só
+  // habilita o botão quando fecha exata com o original.
+  const splitSumCents = splitParts.reduce((s, p) => s + Math.round((Number(p.amount.replace(",", ".")) || 0) * 100), 0);
+  const splitRemainingCents = splitTx ? Math.round(Number(splitTx.amount) * 100) - splitSumCents : 0;
+  const splitReady = splitTx !== null
+    && splitParts.length >= 2
+    && splitParts.length <= 10
+    && splitRemainingCents === 0
+    && splitParts.every((p) => Number(p.amount.replace(",", ".")) > 0 && (DEFAULT_CATEGORIES as readonly string[]).includes(p.category));
+
+  function openSplit(t: Transaction) {
+    setSplitTx(t);
+    setSplitParts([
+      { category: t.category, amount: "" },
+      { category: "Diversos", amount: "" },
+    ]);
+    setSplitMsg("");
+  }
+
+  async function submitSplit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!splitTx || !splitReady) return;
+    setSplitLoading(true);
+    setSplitMsg("");
+    const res = await apiFetch(`/api/transactions/${splitTx.id}/split`, {
+      method: "POST",
+      body: JSON.stringify({
+        parts: splitParts.map((p) => ({ category: p.category, amount: Number(p.amount.replace(",", ".")) })),
+      }),
+    });
+    setSplitLoading(false);
+    if (res.status !== 200) {
+      setSplitMsg(String(res.json.error ?? "Não consegui dividir o lançamento."));
+      return;
+    }
+    setSplitTx(null);
+    setSplitParts([]);
+    await load();
+  }
   function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void) {
     const armed = pendingDelete?.kind === kind && pendingDelete?.id === id;
     if (armed) {
@@ -790,8 +838,50 @@ export default function Dashboard({ email }: { email: string }) {
                 <tbody>{filtered.map((t) => (
                   <tr key={t.id}><td>{t.date}</td><td>{t.description}</td><td>{t.category}</td>
                     <td className={t.type === "receita" ? "pos" : "neg"}>{t.type === "receita" ? "+" : "−"} {brl(Number(t.amount))}</td>
-                    <td>{canWrite && deleteButton("transaction", t.id, "Excluir", () => void deleteTransaction(t.id))}</td></tr>
+                    <td>{canWrite && (
+                      <span className="row">
+                        {t.type === "despesa" && <button onClick={() => openSplit(t)}>Dividir</button>}
+                        {deleteButton("transaction", t.id, "Excluir", () => void deleteTransaction(t.id))}
+                      </span>
+                    )}</td></tr>
                 ))}</tbody></table>
+            )}
+            {splitTx && (
+              <div style={{ marginTop: 16, borderTop: "1px solid var(--border, #ddd)", paddingTop: 12 }}>
+                <h3 style={{ margin: "0 0 4px" }}>Dividir: {splitTx.description} — {brl(Number(splitTx.amount))} · {splitTx.date}</h3>
+                <p className="muted" style={{ margin: "0 0 12px" }}>A soma das partes tem que fechar exatamente {brl(Number(splitTx.amount))}. O lançamento original some e as partes aparecem no lugar dele.</p>
+                <form onSubmit={submitSplit}>
+                  {splitParts.map((p, i) => (
+                    <div className="row" key={i} style={{ marginBottom: 8 }}>
+                      <span className="muted">Parte {i + 1}</span>
+                      <select value={p.category} onChange={(e) => setSplitParts(splitParts.map((q, j) => (j === i ? { ...q, category: e.target.value } : q)))} style={{ width: "auto", flex: 1 }}>
+                        {DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                      <input inputMode="decimal" required placeholder="0,00" value={p.amount} onChange={(e) => setSplitParts(splitParts.map((q, j) => (j === i ? { ...q, amount: e.target.value } : q)))} style={{ width: 130 }} />
+                      {splitParts.length > 2 && (
+                        <button type="button" className="ghost" onClick={() => setSplitParts(splitParts.filter((_, j) => j !== i))}>Remover</button>
+                      )}
+                    </div>
+                  ))}
+                  <div className="row" style={{ marginBottom: 12 }}>
+                    {splitParts.length < 10 && (
+                      <button type="button" onClick={() => setSplitParts([...splitParts, { category: "Diversos", amount: "" }])}>+ parte</button>
+                    )}
+                    <span className={splitRemainingCents === 0 ? "pos" : "neg"}>
+                      {splitRemainingCents === 0
+                        ? "Soma fecha ✅"
+                        : splitRemainingCents > 0
+                          ? `Restam ${brl(splitRemainingCents / 100)}`
+                          : `Passou ${brl(-splitRemainingCents / 100)}`}
+                    </span>
+                  </div>
+                  {splitMsg && <p className="neg">{splitMsg}</p>}
+                  <div className="row">
+                    <button type="submit" disabled={!splitReady || splitLoading}>{splitLoading ? "Dividindo…" : "Confirmar divisão"}</button>
+                    <button type="button" className="ghost" onClick={() => { setSplitTx(null); setSplitParts([]); setSplitMsg(""); }}>Cancelar</button>
+                  </div>
+                </form>
+              </div>
             )}
           </div>
         </>

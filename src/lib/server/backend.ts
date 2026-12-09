@@ -96,8 +96,9 @@ import {
   planProgress,
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
+import { buildSplitParts, validateSplit, type SplitPartInput } from "../../../telegram-bot/src/split.js";
 
-export const BACKEND_VERSION = "1.20.0";
+export const BACKEND_VERSION = "1.21.0";
 
 export class HttpError extends Error {
   status: number;
@@ -345,6 +346,13 @@ export const updateTransactionSchema = z
     date: z.string().regex(DATE_RE).optional(),
   })
   .refine((o) => Object.keys(o).length > 0, { message: "Nada para atualizar." });
+/** Dividir transação (v1.21.0): 2 a 10 partes, soma exata em centavos. */
+export const splitTransactionSchema = z.object({
+  parts: z
+    .array(z.object({ category: z.string().min(1), amount: z.number().positive() }))
+    .min(2, "A divisão precisa de pelo menos 2 partes.")
+    .max(10, "A divisão aceita no máximo 10 partes."),
+});
 export const uuidParamSchema = z.object({ id: z.string().regex(UUID_RE) });
 export const aiUsageSchema = z.object({
   source: z.string().min(1),
@@ -624,6 +632,61 @@ export const updateTransaction: Handler = async (auth, body, params) => {
   if (error) throw new Error(error.message);
   if (!data) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
   return { entityType: "transaction", entityId: id, result: data };
+};
+
+/**
+ * Divide UMA despesa em 2–10 partes (v1.21.0): apaga o original e
+ * insere as partes com a mesma data e a descrição herdada + sufixo
+ * "(parte i/N)". A soma das partes tem que fechar exata em centavos,
+ * então o total do mês não muda. Só despesa; viewer não divide.
+ * Se a inserção das partes falhar, o original é restaurado.
+ */
+export const splitTransaction: Handler = async (auth, body, params) => {
+  requireHouseholdWrite(auth);
+  const { id } = uuidParamSchema.parse(params);
+  const input = splitTransactionSchema.parse(body ?? {});
+  const parts = input.parts as SplitPartInput[];
+  const { data: current, error: e1 } = await auth.db
+    .from("transactions")
+    .select("type, description, amount, category, date")
+    .eq("id", id)
+    .eq("household_id", auth.household.id)
+    .single();
+  if (e1 || !current) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
+  const original = current as { type: string; description: string; amount: number; category: string; date: string };
+  if (original.type !== "despesa") throw httpError(400, "Só despesa pode ser dividida.");
+  const check = validateSplit(parts, Number(original.amount));
+  if (!check.ok) throw httpError(400, check.error);
+  const { error: e2, count } = await auth.db
+    .from("transactions")
+    .delete({ count: "exact" })
+    .eq("id", id)
+    .eq("household_id", auth.household.id);
+  if (e2) throw new Error(e2.message);
+  if (!count) throw httpError(404, "Lançamento não encontrado ou não pertence a esta casa.");
+  const rows = buildSplitParts(original.description, parts).map((p) => ({
+    user_id: auth.userId,
+    household_id: auth.household.id,
+    type: "despesa",
+    description: p.description,
+    amount: p.amount,
+    category: p.category,
+    date: original.date,
+  }));
+  const { data: inserted, error: e3 } = await auth.db.from("transactions").insert(rows).select();
+  if (e3) {
+    await auth.db.from("transactions").insert({
+      user_id: auth.userId,
+      household_id: auth.household.id,
+      type: "despesa",
+      description: original.description,
+      amount: Number(original.amount),
+      category: original.category,
+      date: original.date,
+    });
+    throw new Error(e3.message);
+  }
+  return { entityType: "transaction", entityId: id, result: inserted ?? [] };
 };
 
 export const setBudget: Handler = async (auth, body) => {

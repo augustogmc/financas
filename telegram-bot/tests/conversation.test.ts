@@ -9,6 +9,7 @@ import {
   detectQuery,
   detectSimulation,
   detectSmallTalk,
+  detectSplitRequest,
   formatQueryAnswer,
   greetingText,
   humanFallbackText,
@@ -16,6 +17,7 @@ import {
   monthNamePt,
   normalizeText,
   smallTalkText,
+  splitRequestText,
   type MonthTotals,
 } from "../src/conversation.js";
 import { simulatePurchase } from "../src/simulation.js";
@@ -539,4 +541,14 @@ test("fallback novo pergunta o que a pessoa queria (não pede valor)", () => {
 
 test("falta de valor pede o valor de forma direta", () => {
   assert.match(missingValueText(), /Faltou o valor/);
+});
+
+test("dividir lançamento no bot: detecta o pedido e orienta para o app (v1.21.0)", () => {
+  assert.equal(detectSplitRequest("divide esse gasto em duas categorias"), true);
+  assert.equal(detectSplitRequest("quero dividir o mercado"), true);
+  assert.equal(detectSplitRequest("como faço a divisão dessa despesa?"), true);
+  assert.equal(detectSplitRequest("dividir essa compra"), true);
+  assert.equal(detectSplitRequest("gastei 45 no mercado"), false);
+  assert.equal(detectSplitRequest("quanto gastei esse mês?"), false);
+  assert.match(splitRequestText(), /no app, na aba Lançamentos/);
 });
