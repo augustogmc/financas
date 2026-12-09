@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase, createEphemeralClient } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
@@ -247,7 +247,20 @@ export default function Dashboard({ email }: { email: string }) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passMsg, setPassMsg] = useState("");
 
+  // v1.26.1 — guarda contra corrida entre cargas: cada troca de mês
+  // dispara load() (dois useEffect chamavam load, ver abaixo), e trocas
+  // rápidas empilham mais cargas em voo. Cada load aguarda um
+  // Promise.all de 10 requisições — a do relatório mensal é a mais
+  // lenta (rota auditada no serverless) — e aplicava o resultado
+  // incondicionalmente: uma carga do mês ANTERIOR terminando por último
+  // sobrescrevia o estado com o mês anterior (o recibo mostrava o mês
+  // errado). Só a carga mais recente pode aplicar o resultado; as
+  // demais retornam sem tocar no estado. A carga mais recente é dona
+  // do flag loading, então o retorno antecipado não mexe nele.
+  const loadSeq = useRef(0);
+
   const load = useCallback(async () => {
+    const mySeq = ++loadSeq.current;
     setLoading(true); setError("");
     const { data: sess } = await supabase.auth.getSession();
     const uid = sess.session?.user.id ?? "";
@@ -263,6 +276,7 @@ export default function Dashboard({ email }: { email: string }) {
       apiFetch("/api/onboarding/progress"),
       apiFetch(`/api/monthly-report?month=${month}`),
     ]);
+    if (mySeq !== loadSeq.current) return;
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
     else {
@@ -285,6 +299,11 @@ export default function Dashboard({ email }: { email: string }) {
     setLoading(false);
   }, [month]);
 
+  // v1.26.1 — ao trocar de mês, o recibo do mês anterior não pode
+  // continuar na tela como se fosse o atual: zera o relatório para o
+  // cartão mostrar "Carregando…" até a carga do mês novo responder.
+  useEffect(() => { setMonthlyReport(null); }, [month]);
+
   useEffect(() => { void load(); }, [load]);
 
   // Resumo: recarregar ao voltar para a aba — a projeção vem de
@@ -292,7 +311,13 @@ export default function Dashboard({ email }: { email: string }) {
   // fora do app (ex.: plano criado pelo bot), até recarregar a página
   // (achado na validação da v1.17.1). Vale também para Metas, cujo
   // progresso automático (v1.22.0) usa a mesma projeção.
-  useEffect(() => { if (tab === "resumo" || tab === "metas") void load(); }, [tab, load]);
+  // v1.26.1: este efeito depende só de [tab] — antes incluía `load`,
+  // então cada troca de mês disparava UMA SEGUNDA carga concorrente
+  // junto com o efeito de [load] acima (a corrida que deixava o recibo
+  // um mês atrasado). A troca de mês já é coberta pelo efeito de
+  // [load]; aqui só importa a troca de aba, e o `load` executado é o
+  // do render atual, com o mês atual.
+  useEffect(() => { if (tab === "resumo" || tab === "metas") void load(); }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Auditoria: só as linhas do próprio usuário (RLS). O frontend lê
   // direto do Supabase, como já faz com lançamentos — o backend grava,
