@@ -9,6 +9,7 @@
 // onboarding o texto continua respondendo à pergunta atual (a
 // checagem de onboarding vem antes, no dispatch).
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
+import { findGoalByName, goalProgressLine, type GoalProgressResult } from "./goalProgress.js";
 import { parseInstallmentMention } from "./installments.js";
 import { formatBRL, parseAmount, todayBrasilia } from "./parse.js";
 import { computeProjection, type ProjectionResult } from "./projection.js";
@@ -105,7 +106,47 @@ export type MonthQuery =
   | { kind: "safe_to_spend" }
   | { kind: "projection" }
   | { kind: "simulate_purchase"; amount: number | null; installments: number; description: string | null }
+  | { kind: "goal_progress"; goalName: string | null }
   | { kind: "category_spent"; category: string };
+
+/** Nome da meta citada depois do gatilho ("para a meta viagem teste"
+ * -> "viagem teste"). Tira artigos e preposições do começo ("para",
+ * "juntar para", "comprar um") e um valor no fim ("viagem de 10000"
+ * -> "viagem"); devolve null quando não sobrou nada. */
+function extractGoalName(rest: string): string | null {
+  let s = rest.trim();
+  for (;;) {
+    const m = /^(juntar|para|pra|comprar|um|uma|o|a|os|as|de|do|da)\s+/.exec(s);
+    if (!m) break;
+    s = s.slice(m[0].length);
+  }
+  // Valor no fim é o preço/alvo, não parte do nome.
+  s = s.replace(/\s+de\s+\d[\d.,]*\s*$/, "").replace(/\s+\d[\d.,]*\s*$/, "").trim();
+  if (!s || s.length > 60) return null;
+  return s;
+}
+
+/**
+ * v1.22.0: detecção do progresso das metas — ANTES do guarda de
+ * dígitos do detectQuery, porque "quanto preciso guardar por mês
+ * para a viagem de 10000?" traz número. Casa com "quanto falta para
+ * (a) (minha) meta (X)?", "quando chego na minha meta?", "quando vou
+ * conseguir (juntar para) X?" e "quanto preciso guardar por mês
+ * (para X)?". O nome citado (ou null) vai em `goalName`.
+ */
+export function detectGoalProgress(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  let m = /quanto falta (?:para|pra|na|em) (?:a )?(?:minha )?meta\b\s*(.*)/.exec(n);
+  if (m) return { kind: "goal_progress", goalName: extractGoalName(m[1]) };
+  m = /quando (?:chego|vou chegar|chegarei) (?:na|em|a) (?:minha )?meta\b\s*(.*)/.exec(n);
+  if (m) return { kind: "goal_progress", goalName: extractGoalName(m[1]) };
+  m = /quando vou conseguir\b\s*(.*)/.exec(n);
+  if (m) return { kind: "goal_progress", goalName: extractGoalName(m[1]) };
+  m = /quanto preciso guardar por mes\b\s*(.*)/.exec(n);
+  if (m) return { kind: "goal_progress", goalName: extractGoalName(m[1]) };
+  return null;
+}
 
 /**
  * v1.17.0: detecção da projeção de saldo — ANTES do guarda de dígitos
@@ -243,6 +284,11 @@ export function detectQuery(text: string): MonthQuery | null {
     };
   }
 
+  // v1.22.0: progresso das metas também primeiro — pode trazer
+  // dígito ("quanto preciso guardar por mês para a viagem de 10000?").
+  const goalProgress = detectGoalProgress(text);
+  if (goalProgress) return goalProgress;
+
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
@@ -284,6 +330,8 @@ export interface MonthTotals {
   projection?: ProjectionResult;
   /** v1.18.0: resultado da simulação (simulatePurchase). */
   simulation?: SimulationResult;
+  /** v1.22.0: progresso das metas (getGoalProgress). */
+  goalProgress?: GoalProgressResult;
 }
 
 const MONTH_NAMES = [
@@ -395,6 +443,21 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
         return `${label}Não cabe ❌\nFaltam ${formatBRL(-sim.remainingMonth)} no mês para comprar à vista.${suggestion}`;
       }
       return `${label}Não cabe ❌\nEm ${query.installments}x o saldo em 12 meses ficaria ${formatBRL(sim.projected12WithPlan)} (negativo).${suggestion}`;
+    }
+    case "goal_progress": {
+      const gp = totals.goalProgress;
+      if (!gp || !gp.hasIncome) {
+        return "Você ainda não me disse sua renda mensal. Use /configurar ou informe na aba Conta do app, que eu calculo o progresso das suas metas.";
+      }
+      if (gp.goals.length === 0) {
+        return "Você ainda não tem nenhuma meta. Crie uma no app, na aba Metas de economia.";
+      }
+      const cited = findGoalByName(gp.goals, query.goalName);
+      if (query.goalName && !cited) {
+        return `Não achei nenhuma meta chamada "${query.goalName}".\n${gp.goals.map(goalProgressLine).join("\n")}`;
+      }
+      const list = cited ? [cited] : gp.goals;
+      return list.map(goalProgressLine).join("\n");
     }
   }
 }

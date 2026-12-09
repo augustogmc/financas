@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { supabase, createEphemeralClient } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
+import { computeGoalProgress, formatDateBr, goalProgressDetail } from "../../telegram-bot/src/goalProgress.js";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
@@ -274,8 +275,9 @@ export default function Dashboard({ email }: { email: string }) {
   // Resumo: recarregar ao voltar para a aba — a projeção vem de
   // GET /api/projection e ficava desatualizada quando o dado mudava
   // fora do app (ex.: plano criado pelo bot), até recarregar a página
-  // (achado na validação da v1.17.1).
-  useEffect(() => { if (tab === "resumo") void load(); }, [tab, load]);
+  // (achado na validação da v1.17.1). Vale também para Metas, cujo
+  // progresso automático (v1.22.0) usa a mesma projeção.
+  useEffect(() => { if (tab === "resumo" || tab === "metas") void load(); }, [tab, load]);
 
   // Auditoria: só as linhas do próprio usuário (RLS). O frontend lê
   // direto do Supabase, como já faz com lançamentos — o backend grava,
@@ -945,9 +947,23 @@ export default function Dashboard({ email }: { email: string }) {
                   <strong>{g.title}</strong>
                   {canWrite && deleteButton("goal", g.id, "Excluir", () => void deleteGoal(g.id))}
                 </div>
-                <p>{brl(Number(g.saved_amount))} de {brl(Number(g.target_amount))} — {Math.round(ratio * 100)}%{g.deadline ? ` · prazo ${g.deadline}` : ""}</p>
+                <p>{brl(Number(g.saved_amount))} de {brl(Number(g.target_amount))} — {Math.round(ratio * 100)}%{g.deadline ? ` · prazo ${formatDateBr(g.deadline)}` : ""}</p>
                 <div className="bar"><div style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
-                <p className="muted">Faltam {brl(Math.max(0, Number(g.target_amount) - Number(g.saved_amount)))}.</p>
+                {(() => {
+                  // v1.22.0: progresso automático — mesma conta do bot
+                  // (renda − fixas − média variável, via GET /api/projection).
+                  // Enquanto a projeção carrega, mantém a linha simples.
+                  if (projection === null) {
+                    return <p className="muted">Faltam {brl(Math.max(0, Number(g.target_amount) - Number(g.saved_amount)))}.</p>;
+                  }
+                  if (!projection.hasIncome) {
+                    return <p className="muted">Informe sua renda mensal na aba Conta para eu calcular o progresso desta meta.</p>;
+                  }
+                  const net = (projection.monthlyIncome as number) - projection.fixedBillsMonthly - projection.variableMonthlyAverage;
+                  const p = computeGoalProgress(g, net, todayISO());
+                  const detail = goalProgressDetail(p);
+                  return <p className="muted">{detail.charAt(0).toUpperCase() + detail.slice(1)}</p>;
+                })()}
                 {canWrite && <GoalMove goal={g} onMove={(d) => void moveGoal(g, d)} />}
               </div>
             );

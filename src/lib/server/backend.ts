@@ -97,8 +97,13 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 import { buildSplitParts, validateSplit, type SplitPartInput } from "../../../telegram-bot/src/split.js";
+import {
+  computeGoalProgress,
+  type GoalInput,
+  type GoalProgress,
+} from "../../../telegram-bot/src/goalProgress.js";
 
-export const BACKEND_VERSION = "1.21.0";
+export const BACKEND_VERSION = "1.22.0";
 
 export class HttpError extends Error {
   status: number;
@@ -546,6 +551,31 @@ export const simulatePurchaseSchema = z.object({
   amount: z.number().positive(),
   installments: z.number().int().min(1).max(48).default(1),
 });
+
+/** Progresso automático das metas (v1.22.0): leitura determinística,
+ * sem IA — goals da casa + sobra mensal (mesmo netMensal da projeção
+ * v1.17.0: renda − contas fixas − média variável, via
+ * loadProjectionInput). Sem renda, a sobra é null e o bot/app pedem
+ * para configurar. Viewer pode consultar; nada é salvo. */
+export const getGoalProgress: Handler = async (auth) => {
+  const { input, today } = await loadProjectionInput(auth);
+  const { data, error } = await auth.db
+    .from("goals")
+    .select("title,target_amount,saved_amount,deadline")
+    .eq("household_id", auth.household.id)
+    .order("created_at");
+  if (error) throw new Error(error.message);
+  const hasIncome = input.monthlyIncome !== null && input.monthlyIncome !== undefined;
+  const monthlyNet = hasIncome
+    ? (input.monthlyIncome as number) - input.fixedBillsMonthly - input.variableMonthlyAverage
+    : null;
+  const goals: GoalProgress[] = ((data ?? []) as GoalInput[]).map((g) => computeGoalProgress(g, monthlyNet, today));
+  return {
+    entityType: "goal_progress",
+    entityId: null,
+    result: { hasIncome, monthlyNet, goals },
+  };
+};
 
 /** Simulação "posso comprar isso?" (v1.18.0): leitura determinística,
  * sem IA — só devolve o cálculo com o JWT do usuário e RLS da casa

@@ -270,6 +270,15 @@ async function backendSimulate(jwt: string, amount: number, installments: number
   return (await res.json()) as MonthTotals["simulation"];
 }
 
+/** Progresso das metas (v1.22.0): GET /api/goals/progress devolve o `result` do getGoalProgress. */
+async function backendGoalProgress(jwt: string): Promise<MonthTotals["goalProgress"]> {
+  const res = await fetch(`${BACKEND_URL}/api/goals/progress`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/goals/progress falhou (${res.status}).`);
+  return (await res.json()) as MonthTotals["goalProgress"];
+}
+
 /** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
 async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
   const month = todayBrasilia().slice(0, 7);
@@ -292,6 +301,13 @@ async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void
       }
       const simulation = await backendSimulate(jwt, query.amount, query.installments);
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], simulation };
+      await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
+    // v1.22.0: progresso das metas usa o /api/goals/progress (não o getMonthData).
+    if (query.kind === "goal_progress") {
+      const goalProgress = await backendGoalProgress(jwt);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], goalProgress };
       await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
       return;
     }

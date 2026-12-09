@@ -238,6 +238,7 @@ import {
   deleteTransaction,
   fetchTelegramLinkByChat,
   getExpenseState,
+  getGoalProgress,
   getImportDraft,
   getKnownIdentifiers,
   getMonthData,
@@ -1102,6 +1103,13 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
       }
       const { result } = await simulatePurchase(auth, { amount: query.amount, installments: query.installments }, {});
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], simulation: result as MonthTotals["simulation"] };
+      await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
+    // v1.22.0: progresso das metas usa o getGoalProgress (não o getMonthData).
+    if (query.kind === "goal_progress") {
+      const { result } = await getGoalProgress(auth, {}, {});
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], goalProgress: result as MonthTotals["goalProgress"] };
       await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
       return;
     }

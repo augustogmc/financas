@@ -21,6 +21,7 @@ import {
   type MonthTotals,
 } from "../src/conversation.js";
 import { simulatePurchase } from "../src/simulation.js";
+import { computeGoalProgress } from "../src/goalProgress.js";
 
 const TOTALS: MonthTotals = {
   totalReceitas: 4800,
@@ -522,6 +523,52 @@ test("resposta de gasto por categoria, com e sem lançamentos", () => {
     formatQueryAnswer({ kind: "category_spent", category: "Lazer e entretenimento" }, "2026-12", EMPTY),
     "Você ainda não gastou nada com Lazer e entretenimento em dezembro."
   );
+});
+
+// --- Progresso das metas (v1.22.0) -----------------------------------------
+
+test("progresso da meta vira consulta com o nome citado", () => {
+  assert.deepEqual(detectQuery("quanto falta para minha meta?"), { kind: "goal_progress", goalName: null });
+  assert.deepEqual(detectQuery("quanto falta para a meta viagem teste?"), { kind: "goal_progress", goalName: "viagem teste" });
+  assert.deepEqual(detectQuery("quando chego na minha meta?"), { kind: "goal_progress", goalName: null });
+  assert.deepEqual(detectQuery("quando vou conseguir juntar para viagem?"), { kind: "goal_progress", goalName: "viagem" });
+  assert.deepEqual(detectQuery("quanto preciso guardar por mês para viagem?"), { kind: "goal_progress", goalName: "viagem" });
+  assert.deepEqual(detectQuery("quanto preciso guardar por mês?"), { kind: "goal_progress", goalName: null });
+  // Com dígito também casa (a detecção roda antes do guarda de dígitos).
+  assert.deepEqual(detectQuery("quanto preciso guardar por mês para a viagem de 10000?"), { kind: "goal_progress", goalName: "viagem" });
+  // Não rouba as outras consultas.
+  assert.deepEqual(detectQuery("quanto gastei esse mês?"), { kind: "month_spent" });
+  assert.deepEqual(detectQuery("quanto posso gastar?"), { kind: "safe_to_spend" });
+  assert.deepEqual(detectQuery("qual a projeção do meu saldo?"), { kind: "projection" });
+});
+
+test("resposta do progresso: uma linha por meta, só a citada quando há nome", () => {
+  const goals = [
+    computeGoalProgress({ title: "Viagem", target_amount: 10000, saved_amount: 0, deadline: "2027-06-30" }, 4380, "2026-12-09"),
+    computeGoalProgress({ title: "Reserva", target_amount: 5000, saved_amount: 5000, deadline: null }, 4380, "2026-12-09"),
+  ];
+  const totals: MonthTotals = { ...TOTALS, goalProgress: { hasIncome: true, monthlyNet: 4380, goals } };
+  const all = formatQueryAnswer({ kind: "goal_progress", goalName: null }, "2026-12", totals, "2026-12-09");
+  assert.equal(
+    all,
+    `Viagem: faltam ${formatBRL(10000)} · guardando ${formatBRL(4380)}/mês você chega em 3 meses · para chegar até 30/06/2027, guarde ${formatBRL(10000 / 6)}/mês.\nReserva: Meta batida 🎉`
+  );
+  const one = formatQueryAnswer({ kind: "goal_progress", goalName: "viagem" }, "2026-12", totals, "2026-12-09");
+  assert.match(one, /^Viagem: faltam /);
+  assert.doesNotMatch(one, /Reserva/);
+  const missing = formatQueryAnswer({ kind: "goal_progress", goalName: "carro" }, "2026-12", totals, "2026-12-09");
+  assert.match(missing, /Não achei nenhuma meta chamada "carro"/);
+  assert.match(missing, /Viagem: faltam /);
+});
+
+test("progresso sem metas e sem renda", () => {
+  const empty: MonthTotals = { ...TOTALS, goalProgress: { hasIncome: true, monthlyNet: 4380, goals: [] } };
+  assert.match(
+    formatQueryAnswer({ kind: "goal_progress", goalName: null }, "2026-12", empty, "2026-12-09"),
+    /ainda não tem nenhuma meta/
+  );
+  const noIncome = formatQueryAnswer({ kind: "goal_progress", goalName: null }, "2026-12", TOTALS, "2026-12-09");
+  assert.match(noIncome, /ainda não me disse sua renda mensal/);
 });
 
 test("nome do mês em português", () => {
