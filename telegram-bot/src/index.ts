@@ -223,6 +223,15 @@ async function backendProjection(jwt: string): Promise<MonthTotals["projection"]
   return (await res.json()) as MonthTotals["projection"];
 }
 
+/** Simulação "posso comprar isso?" (v1.18.0): GET /api/simulate devolve o `result` do simulatePurchase. */
+async function backendSimulate(jwt: string, amount: number, installments: number): Promise<MonthTotals["simulation"]> {
+  const res = await fetch(`${BACKEND_URL}/api/simulate?amount=${amount}&installments=${installments}`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/simulate falhou (${res.status}).`);
+  return (await res.json()) as MonthTotals["simulation"];
+}
+
 /** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
 async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
   const month = todayBrasilia().slice(0, 7);
@@ -232,6 +241,19 @@ async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void
     if (query.kind === "projection") {
       const projection = await backendProjection(jwt);
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], projection };
+      await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
+    // v1.18.0: simulação usa o /api/simulate (não o getMonthData).
+    // Sem valor, o bot só pergunta quanto custa — sem chamar o back-end.
+    if (query.kind === "simulate_purchase") {
+      if (query.amount === null) {
+        const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [] };
+        await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
+        return;
+      }
+      const simulation = await backendSimulate(jwt, query.amount, query.installments);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], simulation };
       await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
       return;
     }

@@ -9,10 +9,12 @@
 // onboarding o texto continua respondendo à pergunta atual (a
 // checagem de onboarding vem antes, no dispatch).
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
-import { formatBRL, todayBrasilia } from "./parse.js";
+import { parseInstallmentMention } from "./installments.js";
+import { formatBRL, parseAmount, todayBrasilia } from "./parse.js";
 import { computeProjection, type ProjectionResult } from "./projection.js";
 import { essentialsPaceLine } from "./radar.js";
 import { computeSafeToSpend } from "./safeToSpend.js";
+import type { SimulationResult } from "./simulation.js";
 
 /** Minúsculas, sem acento, sem pontuação, espaços colapsados. */
 export function normalizeText(text: string): string {
@@ -102,6 +104,7 @@ export type MonthQuery =
   | { kind: "month_balance" }
   | { kind: "safe_to_spend" }
   | { kind: "projection" }
+  | { kind: "simulate_purchase"; amount: number | null; installments: number; description: string | null }
   | { kind: "category_spent"; category: string };
 
 /**
@@ -117,6 +120,79 @@ export function detectProjection(text: string): MonthQuery | null {
   if (/quanto (vou ter|terei|ter) em \d+ meses/.test(n)) return { kind: "projection" };
   if (/quanto (vou ter|terei)/.test(n)) return { kind: "projection" };
   return null;
+}
+
+export interface SimulationRequest {
+  /** Preço extraído, ou null quando a pergunta não trouxe valor. */
+  amount: number | null;
+  installments: number;
+  /** Descrição da compra ("celular"), só para exibir de volta. */
+  description: string | null;
+}
+
+/**
+ * Maior número do texto cru que não é a contagem de parcelas: "12x",
+ * "12 vezes", "12 parcelas" e "12 meses" são ignorados — o preço é o
+ * maior dos demais ("posso comprar 2 celulares de 1000?" -> 1000).
+ * Entende formato brasileiro ("2.500,00", "2.500", "2500,50").
+ */
+export function extractSimulationAmount(raw: string): number | null {
+  const re = /(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?|\d+\.\d{1,2})/g;
+  let best: number | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const after = raw.slice(re.lastIndex).trimStart().toLowerCase();
+    if (/^(x\b|vezes\b|parcelas?\b|meses\b)/.test(after)) continue;
+    const v = parseAmount(m[1]);
+    if (v !== null && (best === null || v > best)) best = v;
+  }
+  return best;
+}
+
+/**
+ * A descrição é o que vem entre o gatilho e o preço: "posso comprar
+ * um celular de 2000" -> "celular"; "cabe uma geladeira de 1500 em
+ * 10x" -> "geladeira". Quantidade inicial ("2 celulares") é pulada.
+ * Devolve null quando não há descrição (ex.: "simular compra de
+ * R$ 2500 em 6x").
+ */
+export function extractSimulationDescription(n: string): string | null {
+  const s = n.replace(/^(posso comprar|simular compra|simula compra|cabe comprar|cabe)\s+/, "");
+  const words = s.split(" ");
+  const out: string[] = [];
+  for (const w of words) {
+    if (w === "de" || w === "por" || w === "em" || w === "r" || /^\d/.test(w)) {
+      if (out.length === 0 && /^\d+$/.test(w)) continue; // quantidade ("2 celulares")
+      break;
+    }
+    out.push(w);
+  }
+  const desc = out
+    .join(" ")
+    .replace(/^(um|uma|o|a|os|as|esse|essa|este|esta)\s+/, "")
+    .trim();
+  if (!desc || desc.length > 40) return null;
+  return desc;
+}
+
+/**
+ * v1.18.0: detecção da simulação "posso comprar isso?" — ANTES do
+ * guarda de dígitos do detectQuery, como a projeção, porque a pergunta
+ * traz o valor. Casa com "posso comprar um celular de 2000?",
+ * "cabe uma geladeira de 1500 em 10x?", "cabe comprar um carro de
+ * 50000?", "simular compra de R$ 2500 em 6x". Sem valor, devolve
+ * amount null e o bot pergunta "Quanto custa?".
+ */
+export function detectSimulation(text: string): SimulationRequest | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  if (!/(?:\bposso comprar\b|\bcabe\b|\bsimular compra\b|\bsimula compra\b)/.test(n)) return null;
+  const installments = parseInstallmentMention(text) ?? 1;
+  return {
+    amount: extractSimulationAmount(text),
+    installments,
+    description: extractSimulationDescription(n),
+  };
 }
 
 /** Apelidos que o usuário usa ao perguntar por categoria — ex.:
@@ -154,6 +230,18 @@ export function detectQuery(text: string): MonthQuery | null {
   // guarda abaixo rejeitaria qualquer mensagem com número.
   const projection = detectProjection(text);
   if (projection) return projection;
+
+  // v1.18.0: simulação também primeiro — tem dígito (o preço) e o
+  // guarda abaixo rejeitaria qualquer mensagem com número.
+  const simulation = detectSimulation(text);
+  if (simulation) {
+    return {
+      kind: "simulate_purchase",
+      amount: simulation.amount,
+      installments: simulation.installments,
+      description: simulation.description,
+    };
+  }
 
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
@@ -194,6 +282,8 @@ export interface MonthTotals {
   unpaidFixed?: number;
   /** v1.17.0: projeção de saldo (getProjection). */
   projection?: ProjectionResult;
+  /** v1.18.0: resultado da simulação (simulatePurchase). */
+  simulation?: SimulationResult;
 }
 
 const MONTH_NAMES = [
@@ -276,6 +366,35 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
         ? ""
         : "\nSem histórico de gastos — projeção só com renda e contas fixas.";
       return `Em 3 meses: ${val(p.projected3)} · em 6 meses: ${val(p.projected6)} · em 12 meses: ${val(p.projected12)}.\n${detail}${history}`;
+    }
+    case "simulate_purchase": {
+      if (query.amount === null) {
+        const what = query.description ? ` ${query.description.charAt(0).toUpperCase()}${query.description.slice(1)}` : "";
+        return `Quanto custa${what}? Me diz o valor que eu simulo pra você.`;
+      }
+      const sim = totals.simulation;
+      if (!sim || !sim.hasIncome) {
+        return "Você ainda não me disse sua renda mensal. Use /configurar ou informe na aba Conta do app, que eu simulo sua compra.";
+      }
+      const label = query.description
+        ? `${query.description.charAt(0).toUpperCase()}${query.description.slice(1)} (${formatBRL(query.amount)}${query.installments > 1 ? ` em ${query.installments}x` : " à vista"}) — `
+        : "";
+      const suggestion =
+        sim.suggestedInstallments !== null
+          ? `\nEm ${sim.suggestedInstallments}x a parcela seria ${formatBRL(sim.suggestedInstallmentAmount as number)} e caberia.`
+          : sim.projected12At48 !== null
+            ? `\nNem em 48x cabe — o saldo em 12 meses ficaria ${formatBRL(sim.projected12At48)} (negativo).`
+            : "";
+      if (sim.fits) {
+        if (query.installments === 1) {
+          return `${label}Cabe ✅\nSobram ${formatBRL(sim.remainingMonth)} no mês (${formatBRL(sim.remainingDay)} por dia) depois da compra.`;
+        }
+        return `${label}Cabe ✅\nParcela de ${formatBRL(sim.installmentAmount)}/mês · saldo em 12 meses ficaria ${formatBRL(sim.projected12WithPlan)}.`;
+      }
+      if (query.installments === 1) {
+        return `${label}Não cabe ❌\nFaltam ${formatBRL(-sim.remainingMonth)} no mês para comprar à vista.${suggestion}`;
+      }
+      return `${label}Não cabe ❌\nEm ${query.installments}x o saldo em 12 meses ficaria ${formatBRL(sim.projected12WithPlan)} (negativo).${suggestion}`;
     }
   }
 }

@@ -82,7 +82,9 @@ import {
   computeProjection,
   normalizeName,
   variableAverage,
+  type ProjectionInput,
 } from "../../../telegram-bot/src/projection.js";
+import { simulatePurchase as simulatePurchaseCalc } from "../../../telegram-bot/src/simulation.js";
 import {
   formatInstallmentDescription,
   installmentDates,
@@ -90,7 +92,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.17.2";
+export const BACKEND_VERSION = "1.18.0";
 
 export class HttpError extends Error {
   status: number;
@@ -473,12 +475,12 @@ export const getMonthData: Handler = async (auth, body) => {
   };
 };
 
-/** Projeção de saldo 3/6/12 meses (v1.17.0): leitura determinística,
- * sem IA — só devolve o cálculo com o JWT do usuário e RLS da casa
- * (mesmo padrão de leitura do getMonthData).
- * Sem dupla contagem: parcelas passadas e contas fixas pagas ficam
- * fora da média variável; parcelas futuras entram por vencimento. */
-export const getProjection: Handler = async (auth) => {
+/** Dados crus da projeção (v1.17.0), compartilhados por getProjection
+ * e simulatePurchase (v1.18.0): saldo atual só até hoje (lição da
+ * v1.17.0 — nunca somar transações futuras, porque as parcelas
+ * futuras já existem como transações e são subtraídas explicitamente
+ * por futureInstallmentsTotal; somá-las aqui contaria duas vezes). */
+async function loadProjectionInput(auth: Authed): Promise<{ input: ProjectionInput; today: string; month: string }> {
   const { db, household } = auth;
   const hid = household.id;
   const today = todayBrasilia();
@@ -491,10 +493,7 @@ export const getProjection: Handler = async (auth) => {
   const err = tx.error ?? fb.error;
   if (err) throw new Error(err.message);
   const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null }[];
-  // Saldo atual = só até hoje. As parcelas futuras já existem como
-  // transações no banco (o plano cria as N de uma vez) e são subtraídas
-  // explicitamente por futureInstallmentsTotal — somá-las aqui contaria
-  // duas vezes (bug achado na revisão da v1.17.0 antes da validação).
+  // Saldo atual = só até hoje.
   const currentBalance = rows
     .filter((t) => t.date <= today)
     .reduce(
@@ -510,10 +509,51 @@ export const getProjection: Handler = async (auth) => {
     .map((t) => ({ date: t.date, amount: Number(t.amount) }));
   const monthlyIncome = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
   return {
+    input: { currentBalance, monthlyIncome, fixedBillsMonthly, variableMonthlyAverage: average, monthsWithHistory, futureInstallments },
+    today,
+    month,
+  };
+}
+
+/** Projeção de saldo 3/6/12 meses (v1.17.0): leitura determinística,
+ * sem IA — só devolve o cálculo com o JWT do usuário e RLS da casa
+ * (mesmo padrão de leitura do getMonthData).
+ * Sem dupla contagem: parcelas passadas e contas fixas pagas ficam
+ * fora da média variável; parcelas futuras entram por vencimento. */
+export const getProjection: Handler = async (auth) => {
+  const { input, today, month } = await loadProjectionInput(auth);
+  return {
     entityType: "projection",
     entityId: null,
-    result: computeProjection(
-      { currentBalance, monthlyIncome, fixedBillsMonthly, variableMonthlyAverage: average, monthsWithHistory, futureInstallments },
+    result: computeProjection(input, today, month),
+  };
+};
+
+export const simulatePurchaseSchema = z.object({
+  amount: z.number().positive(),
+  installments: z.number().int().min(1).max(48).default(1),
+});
+
+/** Simulação "posso comprar isso?" (v1.18.0): leitura determinística,
+ * sem IA — só devolve o cálculo com o JWT do usuário e RLS da casa
+ * (mesmo padrão de leitura do getProjection). Nada é salvo: a
+ * simulação não cria lançamento nem plano. */
+export const simulatePurchase: Handler = async (auth, body) => {
+  const { amount, installments } = simulatePurchaseSchema.parse(body ?? {});
+  const { input, today, month } = await loadProjectionInput(auth);
+  const { result: md } = await getMonthData(auth, { month }, {});
+  const totals = md as { totalDespesas: number; unpaidFixed: number };
+  return {
+    entityType: "simulation",
+    entityId: null,
+    result: simulatePurchaseCalc(
+      {
+        ...input,
+        spentMonth: Number(totals.totalDespesas ?? 0),
+        unpaidFixed: Number(totals.unpaidFixed ?? 0),
+        amount,
+        installments,
+      },
       today,
       month
     ),

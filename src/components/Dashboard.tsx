@@ -23,6 +23,21 @@ interface ProjectionData {
   projected12: number;
 }
 
+/** Simulação "posso comprar isso?" (v1.18.0): devolvida por GET /api/simulate. */
+interface SimulationData {
+  hasIncome: boolean;
+  amount: number;
+  installments: number;
+  installmentAmount: number;
+  fits: boolean;
+  remainingMonth: number;
+  remainingDay: number;
+  projected12WithPlan: number;
+  suggestedInstallments: number | null;
+  suggestedInstallmentAmount: number | null;
+  projected12At48: number | null;
+}
+
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
   const { data: session } = await supabase.auth.getSession();
@@ -48,6 +63,13 @@ export default function Dashboard({ email }: { email: string }) {
   const [monthlyIncome, setMonthlyIncome] = useState<number | null>(null);
   // Projeção de saldo (v1.17.0): null até o GET /api/projection responder.
   const [projection, setProjection] = useState<ProjectionData | null>(null);
+  // Simulação "posso comprar isso?" (v1.18.0): null até o usuário simular.
+  const [simAmount, setSimAmount] = useState("");
+  const [simDesc, setSimDesc] = useState("");
+  const [simCount, setSimCount] = useState("1");
+  const [simResult, setSimResult] = useState<SimulationData | null>(null);
+  const [simMsg, setSimMsg] = useState("");
+  const [simLoading, setSimLoading] = useState(false);
   const [incomeInput, setIncomeInput] = useState("");
   const [incomeMsg, setIncomeMsg] = useState("");
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -206,6 +228,23 @@ export default function Dashboard({ email }: { email: string }) {
   useEffect(() => {
     void supabase.auth.getSession().then(({ data }) => setCurrentUserId(data.session?.user.id ?? ""));
   }, []);
+
+  // Simulação "posso comprar isso?" (v1.18.0): só calcula, não salva
+  // nada — nem lançamento, nem plano. O valor aceita formato
+  // brasileiro ("2.000", "2.000,50").
+  async function runSimulation(e: React.FormEvent) {
+    e.preventDefault();
+    setSimMsg(""); setSimResult(null);
+    const amount = Number(simAmount.trim().replace(/\./g, "").replace(",", "."));
+    const n = Number(simCount);
+    if (!Number.isFinite(amount) || amount <= 0) { setSimMsg("Informe um valor maior que zero."); return; }
+    if (!Number.isInteger(n) || n < 1 || n > 48) { setSimMsg("Parcelas de 1 a 48."); return; }
+    setSimLoading(true);
+    const res = await apiFetch(`/api/simulate?amount=${amount}&installments=${n}`);
+    setSimLoading(false);
+    if (res.status !== 200) { setSimMsg(String(res.json.error ?? "Não consegui simular.")); return; }
+    setSimResult(res.json as unknown as SimulationData);
+  }
 
   async function generateInvite(e: React.FormEvent) {
     e.preventDefault();
@@ -579,6 +618,41 @@ export default function Dashboard({ email }: { email: string }) {
                   <p className="muted">Renda {brl(projection.monthlyIncome as number)} − fixas {brl(projection.fixedBillsMonthly)} − média variável {brl(projection.variableMonthlyAverage)} / mês · parcelas futuras {brl(projection.futureInstallments12)}</p>
                   {!projection.hasHistory && <p className="muted">Sem histórico de gastos — projeção só com renda e contas fixas.</p>}
                 </>
+              );
+            })()}
+          </div>
+          <div className="card">
+            <h2>Simular compra</h2>
+            <form onSubmit={runSimulation} className="row">
+              <input value={simAmount} onChange={(e) => setSimAmount(e.target.value)} placeholder="Valor (R$)" inputMode="decimal" style={{ width: 130 }} />
+              <input value={simDesc} onChange={(e) => setSimDesc(e.target.value)} placeholder="Descrição (opcional)" style={{ width: 170 }} />
+              <label>Parcelas <input type="number" min={1} max={48} value={simCount} onChange={(e) => setSimCount(e.target.value)} style={{ width: 64 }} /></label>
+              <button type="submit" disabled={simLoading}>Simular</button>
+            </form>
+            {simMsg && <p className="neg">{simMsg}</p>}
+            {simResult && (() => {
+              const r = simResult;
+              if (!r.hasIncome) {
+                return <p className="muted">Informe sua renda mensal na aba Conta para simular uma compra.</p>;
+              }
+              const head = simDesc.trim() ? `${simDesc.trim()} — ` : "";
+              if (r.fits) {
+                return r.installments === 1 ? (
+                  <p>{head}Cabe ✅ — Sobram <strong>{brl(r.remainingMonth)}</strong> no mês (<strong>{brl(r.remainingDay)}</strong> por dia) depois da compra.</p>
+                ) : (
+                  <p>{head}Cabe ✅ — Parcela de <strong>{brl(r.installmentAmount)}</strong>/mês · saldo em 12 meses ficaria <strong>{brl(r.projected12WithPlan)}</strong>.</p>
+                );
+              }
+              const suggestion = r.suggestedInstallments !== null
+                ? <>Em <strong>{r.suggestedInstallments}x</strong> a parcela seria <strong>{brl(r.suggestedInstallmentAmount as number)}</strong> e caberia.</>
+                : r.projected12At48 !== null
+                  ? <>Nem em 48x cabe — o saldo em 12 meses ficaria <strong className="neg">{brl(r.projected12At48)}</strong>.</>
+                  : null;
+              return (
+                <p>{head}Não cabe ❌ — {r.installments === 1
+                  ? <>Faltam <strong>{brl(-r.remainingMonth)}</strong> no mês para comprar à vista.</>
+                  : <>Em {r.installments}x o saldo em 12 meses ficaria <strong className="neg">{brl(r.projected12WithPlan)}</strong>.</>
+                } {suggestion}</p>
               );
             })()}
           </div>

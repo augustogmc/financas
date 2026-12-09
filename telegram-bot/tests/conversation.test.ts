@@ -7,6 +7,7 @@ import { formatBRL } from "../src/parse.js";
 import { isEssentialCategory } from "../src/categories.js";
 import {
   detectQuery,
+  detectSimulation,
   detectSmallTalk,
   formatQueryAnswer,
   greetingText,
@@ -17,6 +18,7 @@ import {
   smallTalkText,
   type MonthTotals,
 } from "../src/conversation.js";
+import { simulatePurchase } from "../src/simulation.js";
 
 const TOTALS: MonthTotals = {
   totalReceitas: 4800,
@@ -139,6 +141,192 @@ test("projeção sem renda pede para configurar", () => {
   const answer = formatQueryAnswer({ kind: "projection" }, "2026-12", TOTALS, "2026-12-08");
   assert.match(answer, /ainda não me disse sua renda mensal/);
   assert.match(answer, /\/configurar/);
+});
+
+// --- Simulação "posso comprar isso?" (v1.18.0) ------------------------------
+
+test("simulação vira consulta com valor, parcelas e descrição", () => {
+  assert.deepEqual(detectSimulation("posso comprar um celular de 2000?"), {
+    amount: 2000,
+    installments: 1,
+    description: "celular",
+  });
+  assert.deepEqual(detectSimulation("cabe uma geladeira de 1500 em 10x?"), {
+    amount: 1500,
+    installments: 10,
+    description: "geladeira",
+  });
+  assert.deepEqual(detectSimulation("posso comprar um carro de 50000 em 12x?"), {
+    amount: 50000,
+    installments: 12,
+    description: "carro",
+  });
+  assert.deepEqual(detectSimulation("simular compra de R$ 2.500,00 em 6x"), {
+    amount: 2500,
+    installments: 6,
+    description: null,
+  });
+  assert.deepEqual(detectSimulation("posso comprar um celular?"), {
+    amount: null,
+    installments: 1,
+    description: "celular",
+  });
+  // "cabeça" não é "cabe"; gasto normal não é simulação.
+  assert.equal(detectSimulation("dor de cabeça"), null);
+  assert.equal(detectSimulation("gastei 45 no mercado"), null);
+});
+
+test("detectQuery roteia a simulação antes do fluxo de gasto", () => {
+  assert.deepEqual(detectQuery("posso comprar um celular de 2000?"), {
+    kind: "simulate_purchase",
+    amount: 2000,
+    installments: 1,
+    description: "celular",
+  });
+  assert.deepEqual(detectQuery("cabe uma geladeira de 1500 em 10x?"), {
+    kind: "simulate_purchase",
+    amount: 1500,
+    installments: 10,
+    description: "geladeira",
+  });
+});
+
+function simulationTotals(sim: MonthTotals["simulation"]): MonthTotals {
+  return { ...TOTALS, simulation: sim };
+}
+
+test("resposta da simulação à vista que cabe", () => {
+  const totals = simulationTotals(
+    simulatePurchase(
+      {
+        currentBalance: 1000,
+        monthlyIncome: 4800,
+        fixedBillsMonthly: 120,
+        variableMonthlyAverage: 900,
+        monthsWithHistory: 3,
+        futureInstallments: [],
+        spentMonth: 0,
+        unpaidFixed: 0,
+        amount: 2000,
+        installments: 1,
+      },
+      "2026-12-08",
+      "2026-12"
+    )
+  );
+  const answer = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: 2000, installments: 1, description: "celular" },
+    "2026-12",
+    totals,
+    "2026-12-08"
+  );
+  assert.match(answer, /Celular \(R\$\s2\.000,00 à vista\) — Cabe ✅/);
+  assert.match(answer, /Sobram R\$\s2\.800,00 no mês \(R\$\s116,67 por dia\) depois da compra\./);
+});
+
+test("resposta da simulação à vista que não cabe sugere parcelar", () => {
+  const totals = simulationTotals(
+    simulatePurchase(
+      {
+        currentBalance: 1000,
+        monthlyIncome: 4800,
+        fixedBillsMonthly: 120,
+        variableMonthlyAverage: 900,
+        monthsWithHistory: 3,
+        futureInstallments: [],
+        spentMonth: 0,
+        unpaidFixed: 0,
+        amount: 5000,
+        installments: 1,
+      },
+      "2026-12-08",
+      "2026-12"
+    )
+  );
+  const answer = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: 5000, installments: 1, description: null },
+    "2026-12",
+    totals,
+    "2026-12-08"
+  );
+  assert.match(answer, /Não cabe ❌/);
+  assert.match(answer, /Faltam R\$\s200,00 no mês para comprar à vista\./);
+  assert.match(answer, /Em 2x a parcela seria R\$\s2\.500,00 e caberia\./);
+});
+
+test("resposta da simulação parcelada que cabe e que não cabe", () => {
+  const fits = simulationTotals(
+    simulatePurchase(
+      {
+        currentBalance: 1000,
+        monthlyIncome: 4800,
+        fixedBillsMonthly: 120,
+        variableMonthlyAverage: 900,
+        monthsWithHistory: 3,
+        futureInstallments: [],
+        spentMonth: 0,
+        unpaidFixed: 0,
+        amount: 20000,
+        installments: 12,
+      },
+      "2026-12-08",
+      "2026-12"
+    )
+  );
+  const fitsAnswer = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: 20000, installments: 12, description: "geladeira" },
+    "2026-12",
+    fits,
+    "2026-12-08"
+  );
+  assert.match(fitsAnswer, /Geladeira \(R\$\s20\.000,00 em 12x\) — Cabe ✅/);
+  assert.match(fitsAnswer, /Parcela de R\$\s1\.666,66\/mês · saldo em 12 meses ficaria R\$\s26\.360,00\./);
+
+  const noFit = simulationTotals(
+    simulatePurchase(
+      {
+        currentBalance: 0,
+        monthlyIncome: 1000,
+        fixedBillsMonthly: 100,
+        variableMonthlyAverage: 400,
+        monthsWithHistory: 3,
+        futureInstallments: [],
+        spentMonth: 0,
+        unpaidFixed: 0,
+        amount: 20000,
+        installments: 12,
+      },
+      "2026-12-08",
+      "2026-12"
+    )
+  );
+  const noFitAnswer = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: 20000, installments: 12, description: null },
+    "2026-12",
+    noFit,
+    "2026-12-08"
+  );
+  assert.match(noFitAnswer, /Não cabe ❌/);
+  assert.match(noFitAnswer, /Em 12x o saldo em 12 meses ficaria -R\$\s14\.000,00 \(negativo\)\./);
+  assert.match(noFitAnswer, /Em 40x a parcela seria R\$\s500,00 e caberia\./);
+});
+
+test("simulação sem valor pergunta quanto custa; sem renda pede para configurar", () => {
+  const ask = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: null, installments: 1, description: "celular" },
+    "2026-12",
+    TOTALS,
+    "2026-12-08"
+  );
+  assert.match(ask, /Quanto custa Celular\? Me diz o valor que eu simulo pra você\./);
+  const noIncome = formatQueryAnswer(
+    { kind: "simulate_purchase", amount: 2000, installments: 1, description: null },
+    "2026-12",
+    TOTALS,
+    "2026-12-08"
+  );
+  assert.match(noIncome, /ainda não me disse sua renda mensal/);
+  assert.match(noIncome, /\/configurar/);
 });
 
 test("projeção sem histórico avisa que é só renda e fixas", () => {

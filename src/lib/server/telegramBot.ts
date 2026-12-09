@@ -241,6 +241,7 @@ import {
   saveImportDraft,
   saveOnboarding,
   saveOnboardingState,
+  simulatePurchase,
   takeImportDraft,
   updateTransaction,
   type Authed,
@@ -1046,6 +1047,19 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
     if (query.kind === "projection") {
       const { result } = await getProjection(auth, {}, {});
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], projection: result as MonthTotals["projection"] };
+      await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
+    // v1.18.0: simulação usa o simulatePurchase (não o getMonthData).
+    // Sem valor, o bot só pergunta quanto custa — sem chamar o back-end.
+    if (query.kind === "simulate_purchase") {
+      if (query.amount === null) {
+        const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [] };
+        await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+        return;
+      }
+      const { result } = await simulatePurchase(auth, { amount: query.amount, installments: query.installments }, {});
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], simulation: result as MonthTotals["simulation"] };
       await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
       return;
     }
