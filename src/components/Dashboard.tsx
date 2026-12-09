@@ -79,6 +79,20 @@ export default function Dashboard({ email }: { email: string }) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("resumo");
   const [month, setMonth] = useState(() => monthKey(new Date()));
+  // Tema claro/escuro (v1.27.0): padrão escuro; o script do layout já
+  // aplicou a escolha salva em localStorage antes da primeira pintura —
+  // aqui só sincronizamos o estado do React com o <html>.
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  useEffect(() => {
+    const t = document.documentElement.getAttribute("data-theme");
+    if (t === "light" || t === "dark") setTheme(t);
+  }, []);
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("financas-theme", next); } catch { /* sem storage: a troca vale só nesta sessão */ }
+  }
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -760,7 +774,10 @@ export default function Dashboard({ email }: { email: string }) {
     <main>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div><h1 style={{ margin: 0 }}>Gerenciamento Financeiro</h1><p className="muted" style={{ margin: "4px 0" }}>{email}</p></div>
-        <button className="ghost" onClick={signOut}>Sair</button>
+        <div className="row">
+          <button className="ghost" onClick={toggleTheme}>{theme === "dark" ? "☀️ Claro" : "🌙 Escuro"}</button>
+          <button className="ghost" onClick={signOut}>Sair</button>
+        </div>
       </div>
 
       <div className="row card">
