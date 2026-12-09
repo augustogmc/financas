@@ -238,6 +238,7 @@ import {
   deleteTransaction,
   fetchTelegramLinkByChat,
   getExpenseState,
+  getExportCsv,
   getGoalProgress,
   getImportDraft,
   getKnownIdentifiers,
@@ -357,6 +358,30 @@ async function sendMessage(
 
 async function sendChatAction(cfg: BotConfig, chatId: number, action: string): Promise<void> {
   await telegramApi(cfg, "sendChatAction", { chat_id: chatId, action }).catch(() => undefined);
+}
+
+/** Envia um arquivo como documento (v1.24.0: exportação CSV). O
+ * Telegram exige multipart/form-data; o fetch nativo com FormData
+ * monta o boundary sozinho. */
+async function sendDocument(
+  cfg: BotConfig,
+  chatId: number,
+  filename: string,
+  content: string,
+  caption: string
+): Promise<void> {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", caption);
+  form.append("document", new Blob([content], { type: "text/csv" }), filename);
+  const res = await fetch(`https://api.telegram.org/bot${cfg.botToken}/sendDocument`, {
+    method: "POST",
+    body: form,
+  });
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+  if (!res.ok || data.ok === false) {
+    throw new Error(`Telegram sendDocument falhou (${res.status}): ${data.description ?? "erro desconhecido"}`);
+  }
 }
 
 async function answerCallbackQuery(cfg: BotConfig, id: string): Promise<void> {
@@ -1122,6 +1147,18 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
       const { result } = await getMonthlyReport(auth, { month: reportMonth }, {});
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], monthlyReport: result as MonthTotals["monthlyReport"] };
       await sendMessage(cfg, chatId, formatQueryAnswer(query, reportMonth, totals));
+      return;
+    }
+    // v1.24.0: exportação CSV usa o getExportCsv (não o getMonthData)
+    // e respeita o mês nomeado na pergunta ("exportar novembro" ->
+    // novembro do ano atual; sem mês, o mês atual). Envia o arquivo
+    // como documento + a legenda com a contagem.
+    if (query.kind === "export_csv") {
+      const exportMonth = query.month ?? currentMonth();
+      const { result } = await getExportCsv(auth, { month: exportMonth }, {});
+      const ex = result as { month: string; filename: string; count: number; csv: string };
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: ex.month, count: ex.count } };
+      await sendDocument(cfg, chatId, ex.filename, ex.csv, formatQueryAnswer(query, ex.month, totals));
       return;
     }
     const { result } = await getMonthData(auth, { month }, {});

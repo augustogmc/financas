@@ -52,6 +52,7 @@ import {
   type MonthQuery,
   type MonthTotals,
 } from "./conversation.js";
+import { csvFileName } from "./csvExport.js";
 import { withGeminiRetry } from "./geminiRetry.js";
 import { decryptRefreshToken } from "./linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "./ocr.js";
@@ -288,6 +289,17 @@ async function backendMonthlyReport(jwt: string, month: string): Promise<MonthTo
   return (await res.json()) as MonthTotals["monthlyReport"];
 }
 
+/** Exportação CSV (v1.24.0): GET /api/export devolve o CSV cru
+ * (text/csv) e a contagem de lançamentos no header X-Lancamentos. */
+async function backendExportCsv(jwt: string, month: string): Promise<{ csv: string; count: number }> {
+  const res = await fetch(`${BACKEND_URL}/api/export?month=${month}`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/export falhou (${res.status}).`);
+  const csv = await res.text();
+  return { csv, count: Number(res.headers.get("x-lancamentos") ?? "0") || 0 };
+}
+
 /** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
 async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
   const month = todayBrasilia().slice(0, 7);
@@ -327,6 +339,16 @@ async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void
       const monthlyReport = await backendMonthlyReport(jwt, reportMonth);
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], monthlyReport };
       await bot.sendMessage(chatId, formatQueryAnswer(query, reportMonth, totals));
+      return;
+    }
+    // v1.24.0: exportação CSV usa o /api/export (não o getMonthData)
+    // e respeita o mês nomeado na pergunta. Envia o arquivo como
+    // documento, com a legenda (contagem) no próprio documento.
+    if (query.kind === "export_csv") {
+      const exportMonth = query.month ?? month;
+      const { csv, count } = await backendExportCsv(jwt, exportMonth);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: exportMonth, count } };
+      await bot.sendDocument(chatId, Buffer.from(csv, "utf-8"), { caption: formatQueryAnswer(query, exportMonth, totals) }, { filename: csvFileName(exportMonth), contentType: "text/csv" });
       return;
     }
     const totals = await backendMonthData(jwt, month);

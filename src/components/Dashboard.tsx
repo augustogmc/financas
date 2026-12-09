@@ -107,6 +107,9 @@ export default function Dashboard({ email }: { email: string }) {
   const [error, setError] = useState("");
   const [filterType, setFilterType] = useState<"todos" | TransactionType>("todos");
   const [filterCategory, setFilterCategory] = useState("todas");
+  // Exportação CSV do mês (v1.24.0): baixa financas-YYYY-MM.csv.
+  const [exportLoading, setExportLoading] = useState(false);
+  const [exportMsg, setExportMsg] = useState("");
   const [currentUserId, setCurrentUserId] = useState("");
 
   // Casa compartilhada (v1.4): os dados pertencem à casa; membros com
@@ -450,6 +453,36 @@ export default function Dashboard({ email }: { email: string }) {
   async function deleteTransaction(id: string) {
     const { error } = await supabase.from("transactions").delete().eq("id", id);
     if (error) setError(error.message); else await load();
+  }
+
+  /** Exportação CSV do mês (v1.24.0): baixa financas-YYYY-MM.csv
+   * pela rota do back-end (JWT da sessão; RLS + JWT como as demais
+   * rotas). O nome do arquivo vem do Content-Disposition. */
+  async function exportCsv() {
+    setExportMsg("");
+    setExportLoading(true);
+    try {
+      const { data: session } = await supabase.auth.getSession();
+      const token = session.session?.access_token;
+      const res = await fetch(`/api/export?month=${month}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        setExportMsg("Não consegui exportar o CSV agora.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `financas-${month}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setExportMsg("Não consegui exportar o CSV agora.");
+    } finally {
+      setExportLoading(false);
+    }
   }
 
   async function setBudget(e: React.FormEvent) {
@@ -853,6 +886,8 @@ export default function Dashboard({ email }: { email: string }) {
                 <option value="todas">Todas as categorias</option>
                 {categoriesInUse.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
+              <button className="ghost" onClick={() => void exportCsv()} disabled={exportLoading}>{exportLoading ? "Exportando…" : "Exportar CSV"}</button>
+              {exportMsg && <span className="neg">{exportMsg}</span>}
             </div>
             {filtered.length === 0 ? <p className="muted">Nenhum lançamento com esses filtros.</p> : (
               <table><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Valor</th><th /></tr></thead>

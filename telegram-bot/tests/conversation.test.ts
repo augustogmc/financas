@@ -6,11 +6,13 @@ import assert from "node:assert/strict";
 import { formatBRL } from "../src/parse.js";
 import { isEssentialCategory } from "../src/categories.js";
 import {
+  detectExportCsv,
   detectMonthlyReport,
   detectQuery,
   detectSimulation,
   detectSmallTalk,
   detectSplitRequest,
+  exportCsvCaption,
   formatQueryAnswer,
   greetingText,
   humanFallbackText,
@@ -656,5 +658,56 @@ test("relatório mensal: resposta é o recibo formatado (v1.23.0)", () => {
   assert.match(
     formatQueryAnswer({ kind: "monthly_report", month: null }, "2026-12", TOTALS, "2026-12-09"),
     /Não consegui montar o relatório/
+  );
+});
+
+test("exportação CSV: detecção e mês nomeado (v1.24.0)", () => {
+  // Sem mês: mês atual (null).
+  assert.deepEqual(detectExportCsv("exportar csv"), { kind: "export_csv", month: null });
+  assert.deepEqual(detectExportCsv("exportar o mês"), { kind: "export_csv", month: null });
+  assert.deepEqual(detectExportCsv("baixar csv"), { kind: "export_csv", month: null });
+  // Mês nomeado: aquele mês do ano atual (o ano vem de todayBrasilia()).
+  const year = new Date().getFullYear();
+  assert.deepEqual(detectExportCsv("exportar dezembro"), {
+    kind: "export_csv",
+    month: `${year}-12`,
+  });
+  assert.deepEqual(detectExportCsv("me manda o csv de dezembro"), {
+    kind: "export_csv",
+    month: `${year}-12`,
+  });
+  // "março" casa mesmo com o acento perdido na normalização.
+  assert.deepEqual(detectExportCsv("exportar março"), {
+    kind: "export_csv",
+    month: `${year}-03`,
+  });
+  // Não é exportação: perguntas de gasto e lançamentos passam longe.
+  assert.equal(detectExportCsv("quanto gastei esse mês?"), null);
+  assert.equal(detectExportCsv("gastei 45 no mercado"), null);
+  assert.equal(detectExportCsv("qual meu saldo?"), null);
+  assert.equal(detectExportCsv("relatório de dezembro"), null);
+});
+
+test("exportação CSV: detectQuery roteia antes do fluxo de gasto (v1.24.0)", () => {
+  assert.deepEqual(detectQuery("exportar dezembro"), {
+    kind: "export_csv",
+    month: `${new Date().getFullYear()}-12`,
+  });
+  assert.deepEqual(detectQuery("exportar csv"), { kind: "export_csv", month: null });
+});
+
+test("exportação CSV: legenda com a contagem (v1.24.0)", () => {
+  assert.equal(exportCsvCaption("2026-12", 2), "Aqui está o CSV de dezembro — 2 lançamentos.");
+  assert.equal(exportCsvCaption("2026-12", 1), "Aqui está o CSV de dezembro — 1 lançamento.");
+  assert.equal(exportCsvCaption("2026-12", 0), "Aqui está o CSV de dezembro — o mês não tem lançamentos.");
+  const totals: MonthTotals = { ...TOTALS, exportCsv: { month: "2026-12", count: 2 } };
+  assert.equal(
+    formatQueryAnswer({ kind: "export_csv", month: "2026-12" }, "2026-12", totals, "2026-12-09"),
+    "Aqui está o CSV de dezembro — 2 lançamentos."
+  );
+  // Sem dados carregados: pede para tentar de novo, sem quebrar.
+  assert.match(
+    formatQueryAnswer({ kind: "export_csv", month: null }, "2026-12", TOTALS, "2026-12-09"),
+    /Não consegui exportar o CSV/
   );
 });

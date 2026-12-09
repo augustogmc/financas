@@ -106,8 +106,13 @@ import {
   buildMonthlyReport,
   type MonthlyReportTx,
 } from "../../../telegram-bot/src/monthlyReport.js";
+import {
+  csvFileName,
+  transactionsToCsv,
+  type CsvExportTx,
+} from "../../../telegram-bot/src/csvExport.js";
 
-export const BACKEND_VERSION = "1.23.0";
+export const BACKEND_VERSION = "1.24.0";
 
 export class HttpError extends Error {
   status: number;
@@ -600,6 +605,23 @@ export const getMonthlyReport: Handler = async (auth, body) => {
     entityType: "monthly_report",
     entityId: null,
     result: buildMonthlyReport({ month: m, transactions: txs, fixedBillNames: names }),
+  };
+};
+
+/** Exportação CSV do mês (v1.24.0): leitura determinística, sem IA —
+ * reusa o getMonthData (lançamentos do mês). Viewer pode exportar —
+ * é só leitura. O CSV volta como string (com BOM) junto do nome do
+ * arquivo e da contagem; a rota /api/export entrega como text/csv e
+ * o bot envia como documento no chat. */
+export const getExportCsv: Handler = async (auth, body) => {
+  const { month } = monthDataSchema.parse(body ?? {});
+  const m = month ?? currentMonth();
+  const { result: md } = await getMonthData(auth, { month: m }, {});
+  const txs = ((md as { transactions: CsvExportTx[] }).transactions ?? []) as CsvExportTx[];
+  return {
+    entityType: "export_csv",
+    entityId: null,
+    result: { month: m, filename: csvFileName(m), count: txs.length, csv: transactionsToCsv(txs) },
   };
 };
 

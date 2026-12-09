@@ -11,7 +11,7 @@
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
 import { findGoalByName, goalProgressLine, type GoalProgressResult } from "./goalProgress.js";
 import { parseInstallmentMention } from "./installments.js";
-import { formatMonthlyReport, type MonthlyReport } from "./monthlyReport.js";
+import { formatMonthlyReport, monthNameShort, type MonthlyReport } from "./monthlyReport.js";
 import { formatBRL, parseAmount, todayBrasilia } from "./parse.js";
 import { computeProjection, type ProjectionResult } from "./projection.js";
 import { essentialsPaceLine } from "./radar.js";
@@ -109,6 +109,7 @@ export type MonthQuery =
   | { kind: "simulate_purchase"; amount: number | null; installments: number; description: string | null }
   | { kind: "goal_progress"; goalName: string | null }
   | { kind: "monthly_report"; month: string | null }
+  | { kind: "export_csv"; month: string | null }
   | { kind: "category_spent"; category: string };
 
 /** Nome da meta citada depois do gatilho ("para a meta viagem teste"
@@ -184,6 +185,49 @@ export function detectMonthlyReport(text: string): MonthQuery | null {
     }
   }
   return { kind: "monthly_report", month: null };
+}
+
+/**
+ * v1.24.0: detecção da exportação CSV — ANTES do guarda de dígitos
+ * do detectQuery, como os demais detectores. Casa com "exportar
+ * dezembro", "exportar csv", "exportar o mês", "baixar csv" e "me
+ * manda o csv de dezembro". Com mês nomeado (janeiro..dezembro)
+ * devolve aquele mês do ano atual; sem mês, null (o bot usa o mês
+ * atual). Os nomes são normalizados (sem acento), porque o texto já
+ * chega normalizado — "março" vira "marco" e o "março" com acento
+ * nunca casaria.
+ */
+const EXPORT_MONTH_NAMES = REPORT_MONTH_NAMES.map((m) => normalizeText(m));
+
+export function detectExportCsv(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  if (
+    !(
+      /\bexportar\b/.test(n) ||
+      /\bbaixar csv\b/.test(n) ||
+      /\bme manda o csv\b/.test(n) ||
+      /\bmanda o csv\b/.test(n) ||
+      /\benvia o csv\b/.test(n) ||
+      /\benviar csv\b/.test(n)
+    )
+  ) {
+    return null;
+  }
+  const year = todayBrasilia().slice(0, 4);
+  for (let i = 0; i < EXPORT_MONTH_NAMES.length; i++) {
+    if (new RegExp(`\\b${EXPORT_MONTH_NAMES[i]}\\b`).test(n)) {
+      return { kind: "export_csv", month: `${year}-${String(i + 1).padStart(2, "0")}` };
+    }
+  }
+  return { kind: "export_csv", month: null };
+}
+
+/** Legenda do arquivo CSV enviado no chat (app e bot usam o mesmo texto). */
+export function exportCsvCaption(month: string, count: number): string {
+  const name = monthNameShort(month);
+  if (count <= 0) return `Aqui está o CSV de ${name} — o mês não tem lançamentos.`;
+  return `Aqui está o CSV de ${name} — ${count} ${count === 1 ? "lançamento" : "lançamentos"}.`;
 }
 
 /**
@@ -333,6 +377,12 @@ export function detectQuery(text: string): MonthQuery | null {
   const monthlyReport = detectMonthlyReport(text);
   if (monthlyReport) return monthlyReport;
 
+  // v1.24.0: exportação CSV também primeiro — "exportar dezembro"
+  // não tem dígito, mas o detector é específico e não pode ser
+  // roubado por uma pergunta de gasto do mês.
+  const exportCsv = detectExportCsv(text);
+  if (exportCsv) return exportCsv;
+
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
@@ -378,6 +428,8 @@ export interface MonthTotals {
   goalProgress?: GoalProgressResult;
   /** v1.23.0: relatório mensal em recibo (getMonthlyReport). */
   monthlyReport?: MonthlyReport;
+  /** v1.24.0: exportação CSV (getExportCsv) — mês e contagem. */
+  exportCsv?: { month: string; count: number };
 }
 
 const MONTH_NAMES = [
@@ -509,6 +561,11 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       const r = totals.monthlyReport;
       if (!r) return "Não consegui montar o relatório agora. Pode tentar de novo em instantes?";
       return formatMonthlyReport(r, todayIso);
+    }
+    case "export_csv": {
+      const e = totals.exportCsv;
+      if (!e) return "Não consegui exportar o CSV agora. Pode tentar de novo em instantes?";
+      return exportCsvCaption(e.month, e.count);
     }
   }
 }
