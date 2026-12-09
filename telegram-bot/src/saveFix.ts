@@ -11,6 +11,7 @@
 import { isValidCategory } from "./categories.js";
 import { formatBRL, parseAmount, todayBrasilia, type ParsedExpense } from "./parse.js";
 import { categoriesForType, type InlineButton } from "./importFix.js";
+import { isRecurrenceLike, RECURRENCE_PREFIX, type Recurrence } from "./recurrence.js";
 
 /** Prefixo dos callbacks de corrigir/desfazer (distinto de "imp_fix:", "ob:" etc.). */
 export const SAVE_FIX_PREFIX = "sv:";
@@ -29,6 +30,11 @@ export interface SavedExpenseState {
   installmentPlanId?: string;
   installmentsTotal?: number;
   installmentTotalAmount?: number;
+  /** v1.19.0: recorrência detectada do gasto — pergunta de conta fixa. */
+  recurrence?: Recurrence;
+  /** v1.19.0: texto da mensagem "Salvei ✅" SEM a pergunta (para o
+   * [Não, obrigado] editar a mensagem removendo-a). */
+  savedText?: string;
 }
 
 export interface FixingExpenseState {
@@ -87,6 +93,8 @@ export function normalizeSaveState(raw: unknown): ExpenseSaveState | null {
     if (typeof o.installmentPlanId === "string" && o.installmentPlanId) state.installmentPlanId = o.installmentPlanId;
     if (typeof o.installmentsTotal === "number" && Number.isInteger(o.installmentsTotal)) state.installmentsTotal = o.installmentsTotal;
     if (typeof o.installmentTotalAmount === "number" && Number.isFinite(o.installmentTotalAmount)) state.installmentTotalAmount = o.installmentTotalAmount;
+    if (isRecurrenceLike(o.recurrence)) state.recurrence = o.recurrence;
+    if (typeof o.savedText === "string" && o.savedText) state.savedText = o.savedText;
     return state;
   }
   if (o.kind === "fixing" && isFixField(o.field)) {
@@ -150,6 +158,18 @@ export function buildSavedKeyboardWithKeep(): InlineButton[][] {
       { text: "↩ Desfazer", callback_data: `${SAVE_FIX_PREFIX}undo` },
     ],
     [{ text: "✓ Manter", callback_data: `${SAVE_FIX_PREFIX}keep` }],
+  ];
+}
+
+/** Linha da pergunta de conta fixa (v1.19.0): acrescentada ao teclado
+ * do gasto salvo quando ele casa com uma recorrência detectada. */
+export function appendRecurrenceRow(keyboard: InlineButton[][]): InlineButton[][] {
+  return [
+    ...keyboard,
+    [
+      { text: "📌 Criar conta fixa", callback_data: `${RECURRENCE_PREFIX}create` },
+      { text: "Não, obrigado", callback_data: `${RECURRENCE_PREFIX}no` },
+    ],
   ];
 }
 

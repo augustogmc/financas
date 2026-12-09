@@ -38,6 +38,15 @@ interface SimulationData {
   projected12At48: number | null;
 }
 
+/** Recorrência detectada (v1.19.0): devolvida por GET /api/recurrences. */
+interface RecurrenceData {
+  name: string;
+  amount: number;
+  day: number;
+  months: number;
+  category: string;
+}
+
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
   const { data: session } = await supabase.auth.getSession();
@@ -127,6 +136,8 @@ export default function Dashboard({ email }: { email: string }) {
 
   // Parcelas (v1.13.0)
   const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);  const [ipDesc, setIpDesc] = useState("");
+  // Recorrências detectadas (v1.19.0): null até GET /api/recurrences responder.
+  const [recurrences, setRecurrences] = useState<RecurrenceData[]>([]);
   const [ipTotal, setIpTotal] = useState("");
   const [ipCount, setIpCount] = useState("12");
   const [ipStartDate, setIpStartDate] = useState(todayISO());
@@ -163,7 +174,7 @@ export default function Dashboard({ email }: { email: string }) {
     setLoading(true); setError("");
     const { data: sess } = await supabase.auth.getSession();
     const uid = sess.session?.user.id ?? "";
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
@@ -171,6 +182,7 @@ export default function Dashboard({ email }: { email: string }) {
       apiFetch("/api/installments"),
       supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
       apiFetch("/api/projection"),
+      apiFetch("/api/recurrences"),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -180,6 +192,7 @@ export default function Dashboard({ email }: { email: string }) {
       setGoals((gl ?? []) as Goal[]);
       setFixedBills((fb ?? []) as FixedBill[]);
       setInstallmentPlans(Array.isArray(ipRes.json) ? (ipRes.json as InstallmentPlan[]) : []);
+      setRecurrences(Array.isArray(recRes.json) ? (recRes.json as RecurrenceData[]) : []);
       const inc = (pf as { monthly_income: number | null } | null)?.monthly_income ?? null;
       setMonthlyIncome(inc);
       setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
@@ -463,6 +476,19 @@ export default function Dashboard({ email }: { email: string }) {
       const bills = Number(res.json.bills ?? 0);
       setFbMsg(bills > 0 ? `Lembrete enviado no Telegram (${bills} conta${bills === 1 ? "" : "s"} vencendo).` : "Nenhuma conta vencendo nos próximos 3 dias — nada enviado.");
     }
+  }
+
+  // Recorrências (v1.19.0): cria a conta fixa sugerida pelo back-end
+  // (auditada); ao recarregar, a linha some da lista porque o nome
+  // dela passou a ser o de uma conta fixa.
+  async function createFixedBillFromRecurrence(r: RecurrenceData) {
+    setFbMsg("");
+    const res = await apiFetch("/api/fixed-bills", {
+      method: "POST",
+      body: JSON.stringify({ name: r.name, amount: r.amount, due_day: r.day, category: r.category }),
+    });
+    if (res.status !== 200) setFbMsg(String(res.json.error ?? "Não consegui criar a conta fixa."));
+    else { setFbMsg(`Conta fixa ${r.name} criada.`); await load(); }
   }
 
   // Parcelas (v1.13.0): escrita passa pelo back-end (auditada); a
@@ -792,6 +818,20 @@ export default function Dashboard({ email }: { email: string }) {
 
       {tab === "contas-fixas" && (
         <>
+          {recurrences.length > 0 && (
+          <div className="card">
+            <h2>Recorrências detectadas</h2>
+            <p className="muted">Esses gastos se repetem todo mês — dá para virar conta fixa e não precisar lançar de novo.</p>
+            {recurrences.map((r) => (
+              <div key={r.name} style={{ margin: "12px 0" }}>
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <span><strong>{r.name}</strong> — {brl(Number(r.amount))}/mês · todo dia {r.day} (visto em {r.months} meses)</span>
+                  {canWrite && <button onClick={() => void createFixedBillFromRecurrence(r)}>Criar conta fixa</button>}
+                </div>
+              </div>
+            ))}
+          </div>
+          )}
           {canWrite && (
           <div className="card">
             <h2>Nova conta fixa</h2>

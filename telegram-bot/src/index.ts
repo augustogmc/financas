@@ -55,6 +55,7 @@ import { decryptRefreshToken } from "./linkCrypto.js";
 import { OcrUnavailable, ocrImage } from "./ocr.js";
 import {
   SAVE_FIX_PREFIX,
+  appendRecurrenceRow,
   applyFixPatch,
   buildFixCategoryKeyboard,
   buildFixFieldKeyboard,
@@ -71,6 +72,13 @@ import {
   type ExpenseSaveState,
   type FixPatch,
 } from "./saveFix.js";
+import {
+  RECURRENCE_PREFIX,
+  findRecurrenceForExpense,
+  recurrenceCreatedText,
+  recurrenceQuestionLine,
+  type Recurrence,
+} from "./recurrence.js";
 import { parseInstallmentMention } from "./installments.js";
 import {
   appendRadarLines,
@@ -221,6 +229,30 @@ async function backendProjection(jwt: string): Promise<MonthTotals["projection"]
   });
   if (!res.ok) throw new Error(`GET /api/projection falhou (${res.status}).`);
   return (await res.json()) as MonthTotals["projection"];
+}
+
+/** Recorrências (v1.19.0): GET /api/recurrences devolve o `result` do getRecurrences. */
+async function backendRecurrences(jwt: string): Promise<Recurrence[]> {
+  const res = await fetch(`${BACKEND_URL}/api/recurrences`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/recurrences falhou (${res.status}).`);
+  const body = (await res.json()) as unknown;
+  return Array.isArray(body) ? (body as Recurrence[]) : [];
+}
+
+/** POST /api/fixed-bills (v1.19.0 — criar a conta fixa da recorrência). */
+async function backendCreateFixedBill(
+  jwt: string,
+  bill: { name: string; amount: number; due_day: number; category: string }
+): Promise<void> {
+  const res = await fetch(`${BACKEND_URL}/api/fixed-bills`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify(bill),
+  });
+  const body = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) throw new Error(body.error ?? `POST /api/fixed-bills falhou (${res.status}).`);
 }
 
 /** Simulação "posso comprar isso?" (v1.18.0): GET /api/simulate devolve o `result` do simulatePurchase. */
@@ -673,6 +705,29 @@ async function handleExpenseInput(
   } catch (err) {
     console.error("Radar falhou (seguindo sem alertas):", err instanceof Error ? err.message : err);
   }
+  // v1.19.0 (recorrências): mesmos passos do webhook; se a consulta
+  // falhar, manda a mensagem simples sem quebrar o salvamento.
+  if (parsed.expense.type === "despesa") {
+    try {
+      const recs = await backendRecurrences(jwt);
+      const match = findRecurrenceForExpense(recs, parsed.expense);
+      if (match) {
+        const baseText = radarText;
+        radarText = `${baseText}\n\n${recurrenceQuestionLine()}`;
+        radarKeyboard = appendRecurrenceRow(radarKeyboard);
+        savedStates.set(chatId, {
+          kind: "saved",
+          transactionId: saved.id,
+          expense: parsed.expense,
+          createdAtMs: Date.now(),
+          recurrence: match,
+          savedText: baseText,
+        });
+      }
+    } catch (err) {
+      console.error("Recorrência falhou (seguindo sem pergunta):", err instanceof Error ? err.message : err);
+    }
+  }
   await bot.sendMessage(chatId, radarText, {
     reply_markup: { inline_keyboard: radarKeyboard },
   });
@@ -1088,6 +1143,11 @@ bot.on("callback_query", async (query) => {
     await handleSaveFixCallback(chatId, query);
     return;
   }
+  // Recorrência (v1.19.0): criar a conta fixa ou dispensar a pergunta.
+  if (query.data?.startsWith(RECURRENCE_PREFIX)) {
+    await handleRecurrenceCallback(chatId, query);
+    return;
+  }
   // Contas fixas (v1.12.0): pagar e testar lembrete.
   if (query.data?.startsWith("fb:")) {
     if (query.data === "fb:remind") {
@@ -1125,6 +1185,50 @@ bot.on("callback_query", async (query) => {
     return;
   }
 });
+
+// --- Recorrência (v1.19.0) -------------------------------------------------
+// Callbacks "rc:*": a pergunta de conta fixa do gasto salvo. [Criar
+// conta fixa] cria a conta (auditada) e responde; [Não, obrigado]
+// edita a mensagem removendo a pergunta. A sugestão vive no estado do
+// gasto salvo no Map (30 minutos).
+async function handleRecurrenceCallback(
+  chatId: number,
+  query: { data?: string; message?: { message_id: number } }
+): Promise<void> {
+  const data = query.data ?? "";
+  const state = getSavedState(chatId);
+  if (!state || state.kind !== "saved" || !state.recurrence) {
+    await bot.sendMessage(chatId, "Essa sugestão já expirou — as recorrências estão na aba Contas fixas do app.");
+    return;
+  }
+  const recurrence = state.recurrence;
+  if (data === `${RECURRENCE_PREFIX}no`) {
+    const text = state.savedText ?? savedMessageText(state.expense);
+    const keyboard = state.installmentPlanId ? buildSavedPlanKeyboard() : buildSavedKeyboard();
+    await editOrSendPicker(chatId, query.message?.message_id, text, keyboard);
+    return;
+  }
+  if (data === `${RECURRENCE_PREFIX}create`) {
+    try {
+      const jwt = await getJwt();
+      await backendCreateFixedBill(jwt, {
+        name: recurrence.name,
+        amount: recurrence.amount,
+        due_day: recurrence.day,
+        category: recurrence.category,
+      });
+    } catch (err) {
+      await bot.sendMessage(chatId, `Não consegui criar a conta fixa: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+      return;
+    }
+    // Limpa a sugestão do estado: um segundo toque não recria a conta
+    // (o back-end também recusa nome duplicado).
+    const { recurrence: _dropped, savedText: _droppedText, ...rest } = state;
+    savedStates.set(chatId, rest);
+    await bot.sendMessage(chatId, recurrenceCreatedText(recurrence));
+    return;
+  }
+}
 
 // --- Corrigir/desfazer o gasto salvo (v1.8.0) ---------------------------
 // Callbacks "sv:*": o gasto já foi salvo; o estado vive no Map por

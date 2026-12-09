@@ -84,6 +84,7 @@ import {
   variableAverage,
   type ProjectionInput,
 } from "../../../telegram-bot/src/projection.js";
+import { detectRecurrences, recurrenceWindowStart, type Recurrence } from "../../../telegram-bot/src/recurrence.js";
 import { simulatePurchase as simulatePurchaseCalc } from "../../../telegram-bot/src/simulation.js";
 import {
   formatInstallmentDescription,
@@ -92,7 +93,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.18.0";
+export const BACKEND_VERSION = "1.19.0";
 
 export class HttpError extends Error {
   status: number;
@@ -756,6 +757,55 @@ export const markFixedBillPaid: Handler = async (auth, _body, params) => {
 export const remindFixedBills: Handler = async (auth) => {
   const result = await runFixedBillReminders(auth.db, auth.household.id);
   return { entityType: "fixed_bill", entityId: null, result };
+};
+
+// --- Recorrências (v1.19.0) ------------------------------------------------
+/** Detecção de recorrências (v1.19.0): leitura determinística, sem IA —
+ * despesas que se repetem em 2+ meses da janela (mês atual + 3 meses
+ * completos anteriores), com valores dentro de ±10% da mediana, sem
+ * contar pagamentos de conta fixa nem parcelas. Uma recorrência some
+ * da lista quando vira conta fixa: o nome dela passa a casar com a
+ * descrição e o grupo inteiro vira "pagamento de conta fixa". */
+export const getRecurrences: Handler = async (auth) => {
+  const { db, household } = auth;
+  const hid = household.id;
+  const today = todayBrasilia();
+  const month = today.slice(0, 7);
+  const [tx, fb] = await Promise.all([
+    db
+      .from("transactions")
+      .select("type,amount,date,description,category,installment_plan_id")
+      .eq("household_id", hid)
+      .gte("date", recurrenceWindowStart(month))
+      .lte("date", today),
+    db.from("fixed_bills").select("name").eq("household_id", hid),
+  ]);
+  const err = tx.error ?? fb.error;
+  if (err) throw new Error(err.message);
+  const fixedBillNames = new Set(((fb.data ?? []) as { name: string }[]).map((b) => normalizeName(b.name)));
+  const recurrences: Recurrence[] = detectRecurrences(
+    (tx.data ?? []) as { type: string; amount: number; date: string; description: string; category: string; installment_plan_id: string | null }[],
+    fixedBillNames,
+    month
+  );
+  return { entityType: "recurrence", entityId: null, result: recurrences };
+};
+
+/** Cria uma conta fixa a partir de uma recorrência detectada (bot).
+ * Reusa o create_fixed_bill; recusa quando já existe conta fixa com
+ * o mesmo nome (protege o duplo toque no botão [Criar conta fixa]). */
+export const createFixedBillFromRecurrence: Handler = async (auth, body) => {
+  const input = createFixedBillSchema.parse(body ?? {});
+  const { data: existing, error } = await auth.db
+    .from("fixed_bills")
+    .select("name")
+    .eq("household_id", auth.household.id);
+  if (error) throw new Error(error.message);
+  const names = new Set(((existing ?? []) as { name: string }[]).map((b) => normalizeName(b.name)));
+  if (names.has(normalizeName(input.name))) {
+    throw httpError(400, "Já existe uma conta fixa com esse nome.");
+  }
+  return createFixedBill(auth, body, {});
 };
 
 // --- Parcelas (v1.13.0) ---------------------------------------------------

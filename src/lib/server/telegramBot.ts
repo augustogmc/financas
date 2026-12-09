@@ -165,6 +165,7 @@ import {
 } from "../../../telegram-bot/src/conversation.js";
 import {
   SAVE_FIX_PREFIX,
+  appendRecurrenceRow,
   applyFixPatch,
   buildFixCategoryKeyboard,
   buildFixFieldKeyboard,
@@ -180,6 +181,13 @@ import {
   type ExpenseSaveState,
   type FixPatch,
 } from "../../../telegram-bot/src/saveFix.js";
+import {
+  RECURRENCE_PREFIX,
+  findRecurrenceForExpense,
+  recurrenceCreatedText,
+  recurrenceQuestionLine,
+  type Recurrence,
+} from "../../../telegram-bot/src/recurrence.js";
 import { parseInstallmentMention } from "../../../telegram-bot/src/installments.js";
 import {
   appendRadarLines,
@@ -215,6 +223,7 @@ import {
   consumeTelegramLinkCode,
   countAiUsageToday,
   createInstallmentPlan,
+  createFixedBillFromRecurrence,
   currentMonth,
   deleteExpenseState,
   deleteImportDraft,
@@ -229,6 +238,7 @@ import {
   getOnboardingContext,
   getOnboardingState,
   getProjection,
+  getRecurrences,
   importTransactions,
   listFixedBills,
   logAiUsage,
@@ -819,6 +829,31 @@ async function handleExpenseInput(
   } catch (err) {
     console.error("Radar falhou (seguindo sem alertas):", err instanceof Error ? err.message : err);
   }
+  // v1.19.0 (recorrências): se o gasto que acabou de entrar casa com
+  // uma despesa que se repete todo mês e ainda não virou conta fixa, a
+  // resposta ganha a pergunta de criar a conta fixa. Nunca quebra o
+  // salvamento: se a consulta falhar, manda a mensagem simples.
+  if (parsed.expense.type === "despesa") {
+    try {
+      const { result } = await getRecurrences(auth, {}, {});
+      const match = findRecurrenceForExpense((result ?? []) as Recurrence[], parsed.expense);
+      if (match) {
+        const baseText = radarText;
+        radarText = `${baseText}\n\n${recurrenceQuestionLine()}`;
+        radarKeyboard = appendRecurrenceRow(radarKeyboard);
+        await saveExpenseState(auth.db, auth.userId, chatId, {
+          kind: "saved",
+          transactionId: saved.id,
+          expense: parsed.expense,
+          createdAtMs: Date.now(),
+          recurrence: match,
+          savedText: baseText,
+        });
+      }
+    } catch (err) {
+      console.error("Recorrência falhou (seguindo sem pergunta):", err instanceof Error ? err.message : err);
+    }
+  }
   await sendMessage(cfg, chatId, radarText, radarKeyboard);
 }
 
@@ -1341,6 +1376,11 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
     await handleFixedBillCallback(cfg, auth, chatId, query);
     return;
   }
+  // Recorrência (v1.19.0): criar a conta fixa ou dispensar a pergunta.
+  if (query.data?.startsWith(RECURRENCE_PREFIX)) {
+    await handleRecurrenceCallback(cfg, auth, jwt, chatId, query);
+    return;
+  }
   // Importação de extrato (v1.6): confirmação do lote com dedupe.
   if (query.data === "import_cancel") {
     await deleteImportDraft(auth.db, auth.userId, chatId);
@@ -1473,6 +1513,60 @@ async function handleFixedBillCallback(
     } catch (err) {
       await sendMessage(cfg, chatId, err instanceof Error ? err.message : "Ops, algo deu errado por aqui.");
     }
+    return;
+  }
+}
+
+// Callbacks "rc:*" (v1.19.0): a pergunta de conta fixa do gasto salvo.
+// [Criar conta fixa] cria a conta (auditada) e responde; [Não,
+// obrigado] edita a mensagem removendo a pergunta. A sugestão vive no
+// estado do gasto salvo em telegram_pending (30 minutos).
+async function handleRecurrenceCallback(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  query: TelegramCallbackQuery
+): Promise<void> {
+  const data = query.data ?? "";
+  const state = await getExpenseState(auth.db, auth.userId, chatId);
+  if (!state || state.kind !== "saved" || !state.recurrence) {
+    await sendMessage(cfg, chatId, "Essa sugestão já expirou — as recorrências estão na aba Contas fixas do app.");
+    return;
+  }
+  if (auth.household.role !== "owner" && !auth.household.can_add) {
+    await sendMessage(
+      cfg,
+      chatId,
+      "Você só pode consultar esta casa — não pode criar contas fixas. Peça ao dono para liberar a adição."
+    );
+    return;
+  }
+  const recurrence = state.recurrence;
+  if (data === `${RECURRENCE_PREFIX}no`) {
+    const text = state.savedText ?? savedMessageText(state.expense);
+    const keyboard = state.installmentPlanId ? buildSavedPlanKeyboard() : buildSavedKeyboard();
+    await editOrSendPicker(cfg, chatId, query.message?.message_id, text, keyboard);
+    return;
+  }
+  if (data === `${RECURRENCE_PREFIX}create`) {
+    const result = await runAudited(
+      "create_fixed_bill",
+      authHeader(jwt),
+      { name: recurrence.name, amount: recurrence.amount, due_day: recurrence.day, category: recurrence.category },
+      {},
+      createFixedBillFromRecurrence
+    );
+    if (result.status !== 200) {
+      const body = result.json as { error?: string };
+      await sendMessage(cfg, chatId, `Não consegui criar a conta fixa: ${body.error ?? "erro desconhecido"}`);
+      return;
+    }
+    // Limpa a sugestão do estado: um segundo toque não recria a conta
+    // (o back-end também recusa nome duplicado).
+    const { recurrence: _dropped, savedText: _droppedText, ...rest } = state;
+    await saveExpenseState(auth.db, auth.userId, chatId, rest);
+    await sendMessage(cfg, chatId, recurrenceCreatedText(recurrence));
     return;
   }
 }
