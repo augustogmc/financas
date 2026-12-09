@@ -93,7 +93,7 @@ import {
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.19.0";
+export const BACKEND_VERSION = "1.19.1";
 
 export class HttpError extends Error {
   status: number;
@@ -776,8 +776,12 @@ export const getRecurrences: Handler = async (auth) => {
       .from("transactions")
       .select("type,amount,date,description,category,installment_plan_id")
       .eq("household_id", hid)
-      .gte("date", recurrenceWindowStart(month))
-      .lte("date", today),
+      // Sem limite superior de data: a janela é por MÊS (mês atual + 3
+      // anteriores) e o detectRecurrences já filtra por mês. Um
+      // .lte(today) aqui excluiria lançamentos do mês atual datados
+      // depois de hoje (bug achado na validação da v1.19.0: a despesa de
+      // 10/12 não contou porque hoje era 09/12).
+      .gte("date", recurrenceWindowStart(month)),
     db.from("fixed_bills").select("name").eq("household_id", hid),
   ]);
   const err = tx.error ?? fb.error;
