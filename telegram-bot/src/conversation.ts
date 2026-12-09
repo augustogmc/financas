@@ -9,6 +9,7 @@
 // onboarding o texto continua respondendo à pergunta atual (a
 // checagem de onboarding vem antes, no dispatch).
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
+import { accountExportCaption } from "./accountExport.js";
 import { findGoalByName, goalProgressLine, type GoalProgressResult } from "./goalProgress.js";
 import { parseInstallmentMention } from "./installments.js";
 import { formatMonthlyReport, monthNameShort, type MonthlyReport } from "./monthlyReport.js";
@@ -110,6 +111,7 @@ export type MonthQuery =
   | { kind: "goal_progress"; goalName: string | null }
   | { kind: "monthly_report"; month: string | null }
   | { kind: "export_csv"; month: string | null }
+  | { kind: "export_account" }
   | { kind: "category_spent"; category: string };
 
 /** Nome da meta citada depois do gatilho ("para a meta viagem teste"
@@ -158,6 +160,10 @@ export function detectGoalProgress(text: string): MonthQuery | null {
  * "resumo do mês em recibo" e "quanto foi o mês?". Com mês nomeado
  * (janeiro..dezembro) devolve aquele mês do ano atual; sem mês, null
  * (o bot usa o mês atual). "deste mês"/"do mês" também é o mês atual.
+ *
+ * v1.25.0: os nomes são normalizados (sem acento), porque o texto já
+ * chega normalizado — "relatório de março" vira "relatorio de marco"
+ * e o "março" com acento nunca casaria (bug latente da v1.23.0).
  */
 const REPORT_MONTH_NAMES = [
   "janeiro",
@@ -174,13 +180,15 @@ const REPORT_MONTH_NAMES = [
   "dezembro",
 ];
 
+const MONTH_NAMES_NORM = REPORT_MONTH_NAMES.map((m) => normalizeText(m));
+
 export function detectMonthlyReport(text: string): MonthQuery | null {
   const n = normalizeText(text);
   if (!n || n.length > 120) return null;
   if (!(/\brelatorio\b/.test(n) || /\brecibo\b/.test(n) || /quanto foi o mes\b/.test(n))) return null;
   const year = todayBrasilia().slice(0, 4);
-  for (let i = 0; i < REPORT_MONTH_NAMES.length; i++) {
-    if (new RegExp(`\\b${REPORT_MONTH_NAMES[i]}\\b`).test(n)) {
+  for (let i = 0; i < MONTH_NAMES_NORM.length; i++) {
+    if (new RegExp(`\\b${MONTH_NAMES_NORM[i]}\\b`).test(n)) {
       return { kind: "monthly_report", month: `${year}-${String(i + 1).padStart(2, "0")}` };
     }
   }
@@ -197,7 +205,7 @@ export function detectMonthlyReport(text: string): MonthQuery | null {
  * chega normalizado — "março" vira "marco" e o "março" com acento
  * nunca casaria.
  */
-const EXPORT_MONTH_NAMES = REPORT_MONTH_NAMES.map((m) => normalizeText(m));
+const EXPORT_MONTH_NAMES = MONTH_NAMES_NORM;
 
 export function detectExportCsv(text: string): MonthQuery | null {
   const n = normalizeText(text);
@@ -228,6 +236,28 @@ export function exportCsvCaption(month: string, count: number): string {
   const name = monthNameShort(month);
   if (count <= 0) return `Aqui está o CSV de ${name} — o mês não tem lançamentos.`;
   return `Aqui está o CSV de ${name} — ${count} ${count === 1 ? "lançamento" : "lançamentos"}.`;
+}
+
+/**
+ * v1.25.0: detecção da exportação completa dos dados da conta — ANTES
+ * do detectExportCsv no detectQuery, porque "exportar meus dados"
+ * contém "exportar" e cairia no CSV. Casa com "exportar meus dados",
+ * "exportar todos os meus dados", "baixar meus dados" e "me manda
+ * meus dados". Não é mensal: o arquivo é sempre o JSON completo.
+ */
+export function detectExportAccount(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  if (
+    /\bexportar (todos os )?meus dados\b/.test(n) ||
+    /\bexportar todos os dados\b/.test(n) ||
+    /\bbaixar meus dados\b/.test(n) ||
+    /\bme manda meus dados\b/.test(n) ||
+    /\bmanda meus dados\b/.test(n)
+  ) {
+    return { kind: "export_account" };
+  }
+  return null;
 }
 
 /**
@@ -380,6 +410,12 @@ export function detectQuery(text: string): MonthQuery | null {
   // v1.24.0: exportação CSV também primeiro — "exportar dezembro"
   // não tem dígito, mas o detector é específico e não pode ser
   // roubado por uma pergunta de gasto do mês.
+  //
+  // v1.25.0: exportação completa dos dados ANTES do CSV — "exportar
+  // meus dados" contém "exportar" e cairia no detector do CSV.
+  const exportAccount = detectExportAccount(text);
+  if (exportAccount) return exportAccount;
+
   const exportCsv = detectExportCsv(text);
   if (exportCsv) return exportCsv;
 
@@ -430,6 +466,8 @@ export interface MonthTotals {
   monthlyReport?: MonthlyReport;
   /** v1.24.0: exportação CSV (getExportCsv) — mês e contagem. */
   exportCsv?: { month: string; count: number };
+  /** v1.25.0: exportação completa da conta (exportAccountData). */
+  exportAccount?: { sections: string[] };
 }
 
 const MONTH_NAMES = [
@@ -567,6 +605,9 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       if (!e) return "Não consegui exportar o CSV agora. Pode tentar de novo em instantes?";
       return exportCsvCaption(e.month, e.count);
     }
+    case "export_account": {
+      return accountExportCaption();
+    }
   }
 }
 
@@ -595,4 +636,25 @@ export function detectSplitRequest(text: string): boolean {
 
 export function splitRequestText(): string {
   return "Dividir um lançamento é no app, na aba Lançamentos: abra a despesa e toque em Dividir. Por aqui eu só consigo lançar gastos inteiros.";
+}
+
+// --- Excluir conta (v1.25.0) -------------------------------------------------
+// Apagar a conta pelo chat seria apagar por engano numa mensagem — a
+// exclusão é só no app, na aba Conta, em dois passos. O bot só
+// orienta. Detectado antes do fluxo de gasto, para "apagar meus
+// dados" não virar um lançamento nem cair no fallback.
+/** "excluir minha conta", "apagar meus dados", "deletar minha conta". */
+export function detectDeleteAccountRequest(text: string): boolean {
+  const n = normalizeText(text);
+  return (
+    /\b(excluir|apagar|deletar|remover) (a )?minha conta\b/.test(n) ||
+    /\bexcluir (a )?conta\b/.test(n) ||
+    /\bapagar meus dados\b/.test(n) ||
+    /\bapagar todos os meus dados\b/.test(n) ||
+    /\bexcluir meus dados\b/.test(n)
+  );
+}
+
+export function deleteAccountRequestText(): string {
+  return "Excluir a conta é no app, na aba Conta, em dois passos — por aqui eu não apago nada, para não apagar por engano numa mensagem. Antes de excluir, você pode exportar todos os seus dados na mesma aba.";
 }

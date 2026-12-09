@@ -41,6 +41,8 @@ import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 import { anonymizeText, buildExpenseContents } from "./anonymize.js";
 import {
+  deleteAccountRequestText,
+  detectDeleteAccountRequest,
   detectQuery,
   detectSmallTalk,
   detectSplitRequest,
@@ -52,6 +54,7 @@ import {
   type MonthQuery,
   type MonthTotals,
 } from "./conversation.js";
+import { accountExportFileName } from "./accountExport.js";
 import { csvFileName } from "./csvExport.js";
 import { withGeminiRetry } from "./geminiRetry.js";
 import { decryptRefreshToken } from "./linkCrypto.js";
@@ -300,6 +303,17 @@ async function backendExportCsv(jwt: string, month: string): Promise<{ csv: stri
   return { csv, count: Number(res.headers.get("x-lancamentos") ?? "0") || 0 };
 }
 
+/** Exportação completa da conta (v1.25.0): GET /api/account/export
+ * devolve o JSON cru da exportação (a rota entrega o documento
+ * direto, não embrulhado). */
+async function backendAccountExport(jwt: string): Promise<Record<string, unknown>> {
+  const res = await fetch(`${BACKEND_URL}/api/account/export`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/account/export falhou (${res.status}).`);
+  return (await res.json()) as Record<string, unknown>;
+}
+
 /** Pergunta de consulta sobre o mês (v1.7): dados reais, sem IA. */
 async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void> {
   const month = todayBrasilia().slice(0, 7);
@@ -349,6 +363,14 @@ async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void
       const { csv, count } = await backendExportCsv(jwt, exportMonth);
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: exportMonth, count } };
       await bot.sendDocument(chatId, Buffer.from(csv, "utf-8"), { caption: formatQueryAnswer(query, exportMonth, totals) }, { filename: csvFileName(exportMonth), contentType: "text/csv" });
+      return;
+    }
+    // v1.25.0: exportação completa da conta usa o /api/account/export.
+    // Envia o JSON como documento, com a legenda no próprio documento.
+    if (query.kind === "export_account") {
+      const data = await backendAccountExport(jwt);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportAccount: { sections: Object.keys(data) } };
+      await bot.sendDocument(chatId, Buffer.from(JSON.stringify(data, null, 2), "utf-8"), { caption: formatQueryAnswer(query, month, totals) }, { filename: accountExportFileName(), contentType: "application/json" });
       return;
     }
     const totals = await backendMonthData(jwt, month);
@@ -1528,6 +1550,11 @@ bot.on("message", async (msg) => {
       // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
       if (detectSplitRequest(msg.text)) {
         await bot.sendMessage(msg.chat.id, splitRequestText());
+        return;
+      }
+      // Excluir conta (v1.25.0): só no app, na aba Conta — nunca pelo chat.
+      if (detectDeleteAccountRequest(msg.text)) {
+        await bot.sendMessage(msg.chat.id, deleteAccountRequestText());
         return;
       }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor

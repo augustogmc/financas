@@ -154,6 +154,8 @@ import {
   type InlineButton,
 } from "../../../telegram-bot/src/importFix.js";
 import {
+  deleteAccountRequestText,
+  detectDeleteAccountRequest,
   detectQuery,
   detectSmallTalk,
   detectSplitRequest,
@@ -236,6 +238,7 @@ import {
   deleteInstallmentPlan,
   deleteOnboardingState,
   deleteTransaction,
+  exportAccountData,
   fetchTelegramLinkByChat,
   getExpenseState,
   getExportCsv,
@@ -360,20 +363,21 @@ async function sendChatAction(cfg: BotConfig, chatId: number, action: string): P
   await telegramApi(cfg, "sendChatAction", { chat_id: chatId, action }).catch(() => undefined);
 }
 
-/** Envia um arquivo como documento (v1.24.0: exportação CSV). O
- * Telegram exige multipart/form-data; o fetch nativo com FormData
- * monta o boundary sozinho. */
+/** Envia um arquivo como documento (v1.24.0: exportação CSV; v1.25.0:
+ * exportação JSON da conta). O Telegram exige multipart/form-data; o
+ * fetch nativo com FormData monta o boundary sozinho. */
 async function sendDocument(
   cfg: BotConfig,
   chatId: number,
   filename: string,
   content: string,
-  caption: string
+  caption: string,
+  contentType = "text/csv"
 ): Promise<void> {
   const form = new FormData();
   form.append("chat_id", String(chatId));
   form.append("caption", caption);
-  form.append("document", new Blob([content], { type: "text/csv" }), filename);
+  form.append("document", new Blob([content], { type: contentType }), filename);
   const res = await fetch(`https://api.telegram.org/bot${cfg.botToken}/sendDocument`, {
     method: "POST",
     body: form,
@@ -1159,6 +1163,15 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
       const ex = result as { month: string; filename: string; count: number; csv: string };
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: ex.month, count: ex.count } };
       await sendDocument(cfg, chatId, ex.filename, ex.csv, formatQueryAnswer(query, ex.month, totals));
+      return;
+    }
+    // v1.25.0: exportação completa da conta usa o exportAccountData
+    // (não o getMonthData). Envia o JSON como documento + a legenda.
+    if (query.kind === "export_account") {
+      const { result } = await exportAccountData(auth, {}, {});
+      const ex = result as { filename: string; data: Record<string, unknown> };
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportAccount: { sections: Object.keys(ex.data) } };
+      await sendDocument(cfg, chatId, ex.filename, JSON.stringify(ex.data, null, 2), formatQueryAnswer(query, month, totals), "application/json");
       return;
     }
     const { result } = await getMonthData(auth, { month }, {});
@@ -2087,6 +2100,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
       if (detectSplitRequest(msg.text)) {
         await sendMessage(cfg, chatId, splitRequestText());
+        return;
+      }
+      // Excluir conta (v1.25.0): só no app, na aba Conta — nunca pelo chat.
+      if (detectDeleteAccountRequest(msg.text)) {
+        await sendMessage(cfg, chatId, deleteAccountRequestText());
         return;
       }
       // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor

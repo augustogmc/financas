@@ -111,8 +111,13 @@ import {
   transactionsToCsv,
   type CsvExportTx,
 } from "../../../telegram-bot/src/csvExport.js";
+import {
+  accountExportFileName,
+  buildAccountExport,
+  decideAccountDeletion,
+} from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.24.0";
+export const BACKEND_VERSION = "1.25.0";
 
 export class HttpError extends Error {
   status: number;
@@ -192,6 +197,9 @@ export interface Authed {
   db: SupabaseClient;
   /** Casa do usuário (v1.4). Resolvida em authenticate(); nunca nula. */
   household: HouseholdMembership;
+  /** JWT do usuário, só em memória — usado pela tentativa de
+   * autoexclusão no Auth (v1.25.0). Nunca vai para log ou auditoria. */
+  token: string;
 }
 
 /**
@@ -264,7 +272,7 @@ export async function authenticate(authHeader: string | null): Promise<Authed> {
     global: { headers: { Authorization: `Bearer ${token}` } },
   });
   const household = await resolveHousehold(db, data.user.id);
-  return { userId: data.user.id, db, household };
+  return { userId: data.user.id, db, household, token };
 }
 
 // --- Auditoria ------------------------------------------------------------
@@ -367,6 +375,10 @@ export const splitTransactionSchema = z.object({
     .min(2, "A divisão precisa de pelo menos 2 partes.")
     .max(10, "A divisão aceita no máximo 10 partes."),
 });
+/** Excluir a conta (v1.25.0): o front só envia com confirmação explícita. */
+export const deleteAccountSchema = z.object({
+  confirm: z.literal(true, { errorMap: () => ({ message: "Confirme a exclusão para continuar." }) }),
+});
 export const uuidParamSchema = z.object({ id: z.string().regex(UUID_RE) });
 export const aiUsageSchema = z.object({
   source: z.string().min(1),
@@ -439,6 +451,7 @@ function toolEntity(tool: string): string {
   if (tool.includes("household")) return "household";
   if (tool.includes("telegram_link")) return "telegram_link";
   if (tool.includes("onboarding")) return "onboarding";
+  if (tool.includes("account")) return "account";
   if (tool.includes("income") || tool.includes("profile")) return "profile";
   return "month_data";
 }
@@ -622,6 +635,241 @@ export const getExportCsv: Handler = async (auth, body) => {
     entityType: "export_csv",
     entityId: null,
     result: { month: m, filename: csvFileName(m), count: txs.length, csv: transactionsToCsv(txs) },
+  };
+};
+
+// --- Conta: exportar tudo e excluir (v1.25.0) ------------------------------
+// Portabilidade em 1 toque + exclusão de conta. Determinístico, sem IA.
+// O JSON exportado só tem o que o usuário vê no app — sem tokens,
+// hashes ou senhas (as colunas são explícitas e o buildAccountExport
+// remove qualquer campo proibido que venha por engano).
+
+/** Exportação completa dos dados (v1.25.0): leitura determinística,
+ * sem IA — perfil, casa, lançamentos, orçamentos, metas, contas
+ * fixas, parcelas, membros, convites (sem o hash do token), uso de
+ * IA (totais) e as entradas de auditoria do próprio usuário. Viewer
+ * exporta só o que vê — a casa compartilhada inteira, que é o dado
+ * que ele vê no app. Nada é salvo. */
+export const exportAccountData: Handler = async (auth) => {
+  const { db, household } = auth;
+  const hid = household.id;
+  const [prof, tx, bd, gl, fb, pl, mem, inv, ai, au] = await Promise.all([
+    db.from("profiles").select("email, monthly_income").eq("id", auth.userId).single(),
+    db.from("transactions").select("id, type, description, amount, category, date, installment_plan_id, installment_number, created_at").eq("household_id", hid).order("date", { ascending: true }),
+    db.from("budgets").select("id, category, monthly_limit, month, created_at").eq("household_id", hid).order("month", { ascending: true }),
+    db.from("goals").select("id, title, target_amount, saved_amount, deadline, created_at").eq("household_id", hid).order("created_at"),
+    db.from("fixed_bills").select("id, name, amount, due_day, category, is_active, last_paid_month, created_at").eq("household_id", hid).order("name"),
+    db.from("installment_plans").select("id, description, total_amount, installments, category, start_date, is_active, created_at").eq("household_id", hid).order("created_at"),
+    db.from("household_members").select("user_id, role, can_add, created_at").eq("household_id", hid).order("created_at"),
+    // Convites SEM o token_hash (o hash nunca sai do banco).
+    db.from("household_invites").select("id, can_add, expires_at, used_by, used_at, created_by, created_at").eq("household_id", hid).order("created_at"),
+    db.from("ai_usage").select("month, calls, tokens_in, tokens_out, cost_usd").eq("user_id", auth.userId).order("month", { ascending: true }),
+    db.from("audit_logs").select("tool, entity_type, entity_id, status, error, created_at").eq("user_id", auth.userId).order("created_at", { ascending: false }).limit(1000),
+  ]);
+  const err = tx.error ?? bd.error ?? gl.error ?? fb.error ?? pl.error ?? mem.error ?? inv.error ?? ai.error ?? au.error;
+  if (err) throw new Error(err.message);
+  const aiRows = ((ai.data ?? []) as { month: string; calls: number; tokens_in: number; tokens_out: number; cost_usd: number }[]);
+  const profile = (prof.data as { email: string; monthly_income: number | null } | null) ?? null;
+  const doc = buildAccountExport({
+    profile,
+    household: { id: household.id, name: household.name, role: household.role, can_add: household.can_add },
+    transactions: ((tx.data ?? []) as Record<string, unknown>[]),
+    budgets: ((bd.data ?? []) as Record<string, unknown>[]),
+    goals: ((gl.data ?? []) as Record<string, unknown>[]),
+    fixedBills: ((fb.data ?? []) as Record<string, unknown>[]),
+    installmentPlans: ((pl.data ?? []) as Record<string, unknown>[]),
+    members: ((mem.data ?? []) as Record<string, unknown>[]),
+    invites: ((inv.data ?? []) as Record<string, unknown>[]),
+    aiUsage: {
+      totalCalls: aiRows.reduce((s, r) => s + Number(r.calls ?? 0), 0),
+      totalTokensIn: aiRows.reduce((s, r) => s + Number(r.tokens_in ?? 0), 0),
+      totalTokensOut: aiRows.reduce((s, r) => s + Number(r.tokens_out ?? 0), 0),
+      totalCostUsd: aiRows.reduce((s, r) => s + Number(r.cost_usd ?? 0), 0),
+      byMonth: aiRows as unknown as Record<string, unknown>[],
+    },
+    auditLogs: ((au.data ?? []) as Record<string, unknown>[]),
+  });
+  return {
+    entityType: "account",
+    entityId: null,
+    result: { filename: accountExportFileName(), data: doc },
+  };
+};
+
+/**
+ * Tentativa de autoexclusão no Auth (v1.25.0): DELETE /auth/v1/user
+ * com o JWT do PRÓPRIO usuário — NUNCA service_role (o back-end
+ * continua falhando fechado se SUPABASE_SERVICE_ROLE_KEY estiver
+ * definida). O JWT vai só no header desta chamada e nunca é
+ * registrado em log.
+ *
+ * VERIFICADO em 2026-12-09: o GoTrue atual NÃO tem esse endpoint —
+ * a rota /user só aceita GET e PUT (fonte supabase/auth, master) e
+ * o projeto devolve 405 para DELETE. A exclusão de usuário só
+ * existe no Admin API (service_role). A tentativa é mantida (se o
+ * GoTrue um dia aceitar, passa a funcionar) e a recusa cai no
+ * fallback: o app avisa que o login ficou sem dados e deve ser
+ * removido em Supabase > Authentication. Não inventar sucesso.
+ */
+async function tryGoTrueSelfDelete(auth: Authed): Promise<{ ok: boolean; error: string | null }> {
+  try {
+    const res = await fetch(`${supabaseUrl()}/auth/v1/user`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${auth.token}`, apikey: supabaseAnonKey() },
+    });
+    if (res.ok || res.status === 204) return { ok: true, error: null };
+    const body = (await res.json().catch(() => ({}))) as { msg?: string; message?: string };
+    return { ok: false, error: body.msg ?? body.message ?? `O Auth recusou a exclusão (HTTP ${res.status}).` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Falha de rede ao excluir o login." };
+  }
+}
+
+/**
+ * Excluir a conta (v1.25.0): apaga os dados pelo back-end, auditado
+ * como `delete_account` ANTES de apagar (a entrada é a última coisa
+ * escrita — e vai junto no apagão quando a casa é wiped, porque
+ * audit_logs.household_id é ON DELETE CASCADE).
+ *
+ * - Casa com UM membro: apaga transações, orçamentos, metas, contas
+ *   fixas, planos de parcelamento, convites, membros e a casa.
+ * - Casa COMPARTILHADA: remove só a participação do usuário; os dados
+ *   da casa ficam com os outros. Se ele é o dono, a posse passa para
+ *   o membro mais antigo antes de sair (senão, apagar o login
+ *   apagaria a casa por cascata — households.owner_id é
+ *   ON DELETE CASCADE).
+ * - Sempre: vínculo do Telegram, códigos, onboarding, rascunhos do
+ *   bot (telegram_pending, telegram_imports).
+ * - profiles, audit_logs, ai_usage e telegram_link_codes NÃO têm
+ *   política de DELETE (append-only por desenho): a tentativa é feita
+ *   e o que falhar fica listado em `keptByRls` — essas linhas somem
+ *   sozinhas por cascata quando o login é apagado no Auth. Se o Auth
+ *   recusar, elas ficam — e o app avisa com o fallback.
+ *
+ * A escrita de auditoria do runAudited (depois do handler) falha
+ * silenciosamente aqui — o usuário/casa já não existe — e só deixa
+ * uma linha no log do servidor. É esperado, não é erro.
+ */
+export const deleteAccount: Handler = async (auth, body) => {
+  deleteAccountSchema.parse(body ?? {});
+  const { db, household } = auth;
+  const hid = household.id;
+  const { data: members, error: mErr } = await db
+    .from("household_members")
+    .select("user_id, role, created_at")
+    .eq("household_id", hid)
+    .order("created_at", { ascending: true });
+  if (mErr) throw new Error(mErr.message);
+  const memberRows = ((members ?? []) as { user_id: string; role: string; created_at: string }[]);
+  const decision = decideAccountDeletion(memberRows, auth.userId);
+
+  // Auditoria ANTES de apagar: é a última coisa escrita.
+  await writeAudit(db, auth, {
+    tool: "delete_account",
+    entityType: "account",
+    entityId: null,
+    args: { mode: decision.mode, memberCount: memberRows.length, householdId: hid },
+    status: "success",
+  });
+
+  const failures: string[] = [];
+  let membershipRemoved = false;
+  let ownershipTransferred = false;
+
+  if (decision.mode === "wipe_household") {
+    // Transações primeiro (referenciam os planos de parcelamento).
+    // A linha da casa em si NÃO é apagada aqui: households não tem
+    // política de DELETE (só select/insert/update) — ela some por
+    // cascata quando o login é apagado no Auth (owner_id é
+    // ON DELETE CASCADE), junto com o que restar. Se o Auth recusar,
+    // fica uma casa vazia sem membros (o usuário, ao entrar de novo,
+    // ganha uma casa nova pelo resolveHousehold).
+    const steps: [string, PromiseLike<{ error: unknown }>][] = [
+      ["transactions", db.from("transactions").delete().eq("household_id", hid)],
+      ["budgets", db.from("budgets").delete().eq("household_id", hid)],
+      ["goals", db.from("goals").delete().eq("household_id", hid)],
+      ["fixed_bills", db.from("fixed_bills").delete().eq("household_id", hid)],
+      ["installment_plans", db.from("installment_plans").delete().eq("household_id", hid)],
+      ["household_invites", db.from("household_invites").delete().eq("household_id", hid)],
+      ["household_members", db.from("household_members").delete().eq("household_id", hid)],
+    ];
+    for (const [table, p] of steps) {
+      const { error } = await p;
+      if (error) failures.push(`${table}: ${(error as { message?: string }).message ?? "falhou"}`);
+    }
+    membershipRemoved = !failures.some((f) => f.startsWith("household_members:"));
+  } else {
+    // Casa compartilhada: transfere a posse antes de sair (só o dono
+    // transfere; membro comum não é dono e não transfere nada).
+    if (decision.isOwner && decision.newOwnerId) {
+      const { error: e1 } = await db.from("households").update({ owner_id: decision.newOwnerId }).eq("id", hid);
+      const { error: e2 } = await db
+        .from("household_members")
+        .update({ role: "owner", can_add: true })
+        .eq("household_id", hid)
+        .eq("user_id", decision.newOwnerId);
+      if (e1 || e2) {
+        failures.push(`transferência da posse: ${((e1 ?? e2) as { message?: string }).message ?? "falhou"}`);
+      } else {
+        ownershipTransferred = true;
+      }
+    }
+    // Remove a participação (só o dono remove membros pelo RLS; o
+    // membro comum depende da cascata do Auth — ver abaixo).
+    const { error: mDelErr } = await db
+      .from("household_members")
+      .delete()
+      .eq("household_id", hid)
+      .eq("user_id", auth.userId);
+    if (mDelErr) {
+      failures.push(`household_members: ${(mDelErr as { message?: string }).message ?? "falhou"}`);
+    } else {
+      membershipRemoved = true;
+    }
+  }
+
+  // Sempre: vínculo do Telegram e rascunhos do bot.
+  const userScoped: [string, PromiseLike<{ error: unknown }>][] = [
+    ["telegram_links", db.from("telegram_links").delete().eq("user_id", auth.userId)],
+    ["telegram_onboarding", db.from("telegram_onboarding").delete().eq("user_id", auth.userId)],
+    ["telegram_pending", db.from("telegram_pending").delete().eq("user_id", auth.userId)],
+    ["telegram_imports", db.from("telegram_imports").delete().eq("user_id", auth.userId)],
+  ];
+  for (const [table, p] of userScoped) {
+    const { error } = await p;
+    if (error) failures.push(`${table}: ${(error as { message?: string }).message ?? "falhou"}`);
+  }
+
+  // Append-only por desenho (sem política de DELETE): a tentativa é
+  // feita e o que falhar fica listado — essas linhas somem por
+  // cascata quando o login é apagado no Auth.
+  const keptByRls: string[] = [];
+  for (const [table, col] of [
+    ["profiles", "id"],
+    ["audit_logs", "user_id"],
+    ["ai_usage", "user_id"],
+    ["telegram_link_codes", "user_id"],
+  ] as const) {
+    const { error } = await db.from(table).delete().eq(col, auth.userId);
+    if (error) keptByRls.push(table);
+  }
+
+  const authDelete = await tryGoTrueSelfDelete(auth);
+  return {
+    entityType: "account",
+    entityId: null,
+    result: {
+      deleted: true,
+      mode: decision.mode,
+      householdWiped: decision.mode === "wipe_household",
+      membershipRemoved,
+      ownershipTransferred,
+      newOwnerId: decision.newOwnerId,
+      authDeleted: authDelete.ok,
+      authDeleteError: authDelete.error,
+      keptByRls,
+      failures,
+    },
   };
 };
 

@@ -110,6 +110,12 @@ export default function Dashboard({ email }: { email: string }) {
   // Exportação CSV do mês (v1.24.0): baixa financas-YYYY-MM.csv.
   const [exportLoading, setExportLoading] = useState(false);
   const [exportMsg, setExportMsg] = useState("");
+  // Conta: exportar tudo e excluir (v1.25.0).
+  const [accountExportLoading, setAccountExportLoading] = useState(false);
+  const [accountExportMsg, setAccountExportMsg] = useState("");
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteMsg, setDeleteMsg] = useState("");
   const [currentUserId, setCurrentUserId] = useState("");
 
   // Casa compartilhada (v1.4): os dados pertencem à casa; membros com
@@ -482,6 +488,74 @@ export default function Dashboard({ email }: { email: string }) {
       setExportMsg("Não consegui exportar o CSV agora.");
     } finally {
       setExportLoading(false);
+    }
+  }
+
+  /** Exportar todos os dados (v1.25.0): baixa financas-dados.json
+   * pela rota do back-end (JWT da sessão; RLS + JWT como as demais
+   * rotas). O JSON só tem o que o usuário vê no app — sem tokens,
+   * hashes ou senhas. */
+  async function exportAccount() {
+    setAccountExportMsg("");
+    setAccountExportLoading(true);
+    try {
+      const { data: session } = await supabase.auth.getSession();
+      const token = session.session?.access_token;
+      const res = await fetch("/api/account/export", {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        setAccountExportMsg("Não consegui exportar seus dados agora.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "financas-dados.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setAccountExportMsg("Arquivo baixado: financas-dados.json.");
+    } catch {
+      setAccountExportMsg("Não consegui exportar seus dados agora.");
+    } finally {
+      setAccountExportLoading(false);
+    }
+  }
+
+  /** Excluir a conta (v1.25.0): DELETE /api/account com confirmação
+   * explícita. Depois de excluir (ou da tentativa), faz sign-out e
+   * volta para o login. Se o Auth recusar apagar o login, avisa com
+   * o fallback — sem inventar sucesso. */
+  async function deleteAccount() {
+    setDeleteMsg("");
+    setDeleteLoading(true);
+    try {
+      const { data: session } = await supabase.auth.getSession();
+      const token = session.session?.access_token;
+      const res = await fetch("/api/account", {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ confirm: true }),
+      });
+      const r = (await res.json().catch(() => ({}))) as { error?: string; authDeleted?: boolean };
+      if (!res.ok) {
+        setDeleteMsg(r.error ?? "Não consegui excluir sua conta.");
+        return;
+      }
+      if (r.authDeleted === false) {
+        setDeleteMsg("Seus dados foram apagados. O login ficou sem dados — remova-o em Supabase > Authentication se quiser.");
+      }
+      setDeleteConfirm(false);
+      await supabase.auth.signOut();
+      router.push("/login");
+    } catch {
+      setDeleteMsg("Não consegui excluir sua conta.");
+    } finally {
+      setDeleteLoading(false);
     }
   }
 
@@ -1272,6 +1346,45 @@ export default function Dashboard({ email }: { email: string }) {
               <p className="muted">O Telegram abre o bot com <code>/vincular {linkCode}</code> já digitado — é só tocar em enviar.</p>
             </>
           )}
+        </div>
+
+        <div className="card">
+          <h2>Seus dados</h2>
+          <p className="muted">
+            Leve tudo com você ou apague tudo: exporte seus dados em JSON
+            ou exclua sua conta. A exportação tem tudo o que você vê no
+            app — lançamentos, orçamentos, metas, contas fixas, parcelas
+            e auditoria — sem senhas nem tokens.
+          </p>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button onClick={() => void exportAccount()} disabled={accountExportLoading}>
+              {accountExportLoading ? "Exportando…" : "Exportar todos os meus dados"}
+            </button>
+            <button className="ghost" onClick={() => { setDeleteMsg(""); setDeleteConfirm(true); }}>
+              Excluir minha conta
+            </button>
+          </div>
+          {accountExportMsg && <p>{accountExportMsg}</p>}
+          {deleteConfirm && (
+            <div style={{ marginTop: 12, border: "1px solid #c00", borderRadius: 8, padding: 12 }}>
+              <p><strong>Excluir sua conta apaga seus dados. Não dá para desfazer.</strong></p>
+              <p>
+                {members.length <= 1
+                  ? "Você é o único membro da casa: isso apaga todos os lançamentos, orçamentos, metas, contas fixas, parcelas, convites e a casa — e o login também é apagado."
+                  : household?.role === "owner"
+                    ? "Você é o dono da casa: a posse passa para o membro mais antigo e você sai da casa. Os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados — e o login também é apagado."
+                    : "Você sai da casa; os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados — e o login também é apagado."}
+              </p>
+              <p className="muted">Antes de excluir, exporte seus dados no botão ao lado — depois não há como recuperar.</p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button onClick={() => void deleteAccount()} disabled={deleteLoading}>
+                  {deleteLoading ? "Excluindo…" : "Excluir tudo"}
+                </button>
+                <button className="ghost" onClick={() => setDeleteConfirm(false)}>Cancelar</button>
+              </div>
+            </div>
+          )}
+          {deleteMsg && <p>{deleteMsg}</p>}
         </div>
         </>
       )}
