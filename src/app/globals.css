@@ -68,8 +68,19 @@ input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1;
 .icon-btn { padding: 8px; line-height: 0; }
 @media (max-width: 899px) {
   .topbar { display: flex; align-items: center; gap: 12px; position: sticky; top: 0; z-index: 40; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; }
-  .sidebar { transform: translateX(-102%); transition: transform .25s ease; }
-  .sidebar.open { transform: translateX(0); }
+  /* v1.29.1 — o drawer FECHADO não pode continuar sendo um elemento
+     posicionado fora da viewport: além do translateX, ele fica
+     visibility:hidden, com o atraso igual ao da transição para o slide
+     de saída ainda acontecer. O drawer é o único elemento do app
+     posicionado fora da tela por desenho (getBoundingClientRect com
+     left < 0) — em alguns motores, um fixed fora da viewport cria
+     área rolável horizontal e a página pode ficar deslocada para a
+     direita no mobile, com o sanduíche fora da tela e texto cortado
+     na borda esquerda. O overflow-x: clip de html/body já continha
+     isso no Chromium, mas o drawer fechado também não deve receber
+     foco nem clique. Abrir restaura a visibilidade na hora. */
+  .sidebar { transform: translateX(-102%); transition: transform .25s ease, visibility 0s linear .25s; visibility: hidden; }
+  .sidebar.open { transform: translateX(0); visibility: visible; transition: transform .25s ease, visibility 0s; }
   .overlay { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 20; }
   main { margin-left: 0; }
 }
