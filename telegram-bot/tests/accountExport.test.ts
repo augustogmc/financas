@@ -9,6 +9,7 @@ import {
   buildAccountExport,
   decideAccountDeletion,
   stripSecrets,
+  summarizeAiUsage,
   type AccountExportInput,
 } from "../src/accountExport.js";
 import {
@@ -31,10 +32,10 @@ function input(partial: Partial<AccountExportInput> = {}): AccountExportInput {
     budgets: [{ id: "b-1", category: "Alimentação", monthly_limit: 1500, month: "2026-12" }],
     goals: [{ id: "g-1", title: "Viagem", target_amount: 10000, saved_amount: 0, deadline: null }],
     fixedBills: [{ id: "f-1", name: "Aluguel", amount: 120, due_day: 9, category: "Moradia", is_active: true }],
-    installmentPlans: [{ id: "p-1", description: "Geladeira", total_amount: 1200, installments: 12 }],
+    installmentPlans: [{ id: "p-1", description: "Geladeira", total_amount: 1200, installments_total: 12, installment_amount: 100 }],
     members: [{ user_id: "u-1", role: "owner", can_add: true, created_at: "2026-12-01T00:00:00Z" }],
     invites: [{ id: "i-1", can_add: true, expires_at: "2026-12-16T00:00:00Z", used_by: null, used_at: null }],
-    aiUsage: { totalCalls: 3, totalTokensIn: 100, totalTokensOut: 20, totalCostUsd: 0.001, byMonth: [{ month: "2026-12", calls: 3 }] },
+    aiUsage: { totalCalls: 3, totalTokensIn: 100, totalTokensOut: 20, totalCostUsd: 0.001, byMonth: [{ month: "2026-12", calls: 3, tokens_in: 100, tokens_out: 20, cost_usd: 0.001 }] },
     auditLogs: [{ tool: "add_transaction", entity_type: "transaction", status: "success", created_at: "2026-12-09T00:00:00Z" }],
     ...partial,
   };
@@ -55,7 +56,7 @@ function findSecretKeys(value: unknown, path = "$"): string[] {
 
 test("(a) exportação monta todas as seções, sem segredos", () => {
   const doc = buildAccountExport(input());
-  assert.equal(doc.version, "1.25.0");
+  assert.equal(doc.version, "1.25.1");
   assert.ok(typeof doc.exportedAt === "string" && (doc.exportedAt as string).length > 0);
   for (const section of ["profile", "household", "transactions", "budgets", "goals", "fixedBills", "installmentPlans", "members", "invites", "aiUsage", "auditLogs"]) {
     assert.ok(section in doc, `falta a seção ${section}`);
@@ -66,6 +67,30 @@ test("(a) exportação monta todas as seções, sem segredos", () => {
   assert.deepEqual(findSecretKeys(doc), []);
   assert.equal(accountExportFileName(), "financas-dados.json");
   assert.equal(accountExportCaption(), "Aqui estão todos os seus dados.");
+});
+
+test("(a) summarizeAiUsage agrupa por mês a partir de created_at (v1.25.1)", () => {
+  // A tabela ai_usage não tem coluna month nem calls (migração 0003):
+  // uma linha por chamada; o mês é o prefixo YYYY-MM de created_at.
+  const summary = summarizeAiUsage([
+    { created_at: "2026-12-05T10:00:00Z", source: "bot", model: "gemini-3.5-flash-lite", tokens_in: 100, tokens_out: 20, cost_usd: 0.001 },
+    { created_at: "2026-12-20T15:30:00Z", source: "bot", model: "gemini-3.5-flash-lite", tokens_in: 50, tokens_out: 10, cost_usd: 0.0005 },
+    { created_at: "2026-11-30T23:59:00Z", source: "bot", model: "gemini-3.5-flash-lite", tokens_in: 200, tokens_out: 40, cost_usd: 0.002 },
+  ]);
+  assert.equal(summary.totalCalls, 3);
+  assert.equal(summary.totalTokensIn, 350);
+  assert.equal(summary.totalTokensOut, 70);
+  assert.equal(summary.totalCostUsd, 0.0035);
+  assert.deepEqual(summary.byMonth, [
+    { month: "2026-11", calls: 1, tokens_in: 200, tokens_out: 40, cost_usd: 0.002 },
+    { month: "2026-12", calls: 2, tokens_in: 150, tokens_out: 30, cost_usd: 0.0015 },
+  ]);
+  // Mês vazio: totais zerados e byMonth vazio.
+  assert.deepEqual(summarizeAiUsage([]), { totalCalls: 0, totalTokensIn: 0, totalTokensOut: 0, totalCostUsd: 0, byMonth: [] });
+  // created_at inválido não quebra: cai em "sem-data".
+  const odd = summarizeAiUsage([{ created_at: "", source: "bot", model: "m", tokens_in: 1, tokens_out: 0, cost_usd: 0 }]);
+  assert.equal(odd.totalCalls, 1);
+  assert.deepEqual(odd.byMonth, [{ month: "sem-data", calls: 1, tokens_in: 1, tokens_out: 0, cost_usd: 0 }]);
 });
 
 test("(a) stripSecrets remove token/hash/senha mesmo se o banco devolver", () => {

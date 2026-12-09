@@ -115,9 +115,11 @@ import {
   accountExportFileName,
   buildAccountExport,
   decideAccountDeletion,
+  summarizeAiUsage,
+  type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.25.0";
+export const BACKEND_VERSION = "1.25.1";
 
 export class HttpError extends Error {
   status: number;
@@ -653,22 +655,31 @@ export const getExportCsv: Handler = async (auth, body) => {
 export const exportAccountData: Handler = async (auth) => {
   const { db, household } = auth;
   const hid = household.id;
-  const [prof, tx, bd, gl, fb, pl, mem, inv, ai, au] = await Promise.all([
+  const [prof, tx, bd, gl, fb, pl, mem, ai, au] = await Promise.all([
     db.from("profiles").select("email, monthly_income").eq("id", auth.userId).single(),
     db.from("transactions").select("id, type, description, amount, category, date, installment_plan_id, installment_number, created_at").eq("household_id", hid).order("date", { ascending: true }),
     db.from("budgets").select("id, category, monthly_limit, month, created_at").eq("household_id", hid).order("month", { ascending: true }),
     db.from("goals").select("id, title, target_amount, saved_amount, deadline, created_at").eq("household_id", hid).order("created_at"),
     db.from("fixed_bills").select("id, name, amount, due_day, category, is_active, last_paid_month, created_at").eq("household_id", hid).order("name"),
-    db.from("installment_plans").select("id, description, total_amount, installments, category, start_date, is_active, created_at").eq("household_id", hid).order("created_at"),
+    // v1.25.1: a coluna é installments_total (migração 0012), não "installments".
+    db.from("installment_plans").select("id, description, total_amount, installments_total, installment_amount, category, start_date, is_active, created_at").eq("household_id", hid).order("created_at"),
     db.from("household_members").select("user_id, role, can_add, created_at").eq("household_id", hid).order("created_at"),
-    // Convites SEM o token_hash (o hash nunca sai do banco).
-    db.from("household_invites").select("id, can_add, expires_at, used_by, used_at, created_by, created_at").eq("household_id", hid).order("created_at"),
-    db.from("ai_usage").select("month, calls, tokens_in, tokens_out, cost_usd").eq("user_id", auth.userId).order("month", { ascending: true }),
+    // v1.25.1: ai_usage NÃO tem "month" nem "calls" (migração 0003: uma
+    // linha por chamada, com created_at) — o agrupamento mensal é feito
+    // em JS por summarizeAiUsage.
+    db.from("ai_usage").select("created_at, source, model, tokens_in, tokens_out, cost_usd").eq("user_id", auth.userId).order("created_at", { ascending: true }),
     db.from("audit_logs").select("tool, entity_type, entity_id, status, error, created_at").eq("user_id", auth.userId).order("created_at", { ascending: false }).limit(1000),
   ]);
-  const err = tx.error ?? bd.error ?? gl.error ?? fb.error ?? pl.error ?? mem.error ?? inv.error ?? ai.error ?? au.error;
+  const err = tx.error ?? bd.error ?? gl.error ?? fb.error ?? pl.error ?? mem.error ?? ai.error ?? au.error;
   if (err) throw new Error(err.message);
-  const aiRows = ((ai.data ?? []) as { month: string; calls: number; tokens_in: number; tokens_out: number; cost_usd: number }[]);
+  // Convites SEM o token_hash (o hash nunca sai do banco). A política
+  // RLS de convites é só do dono (household_invites_owner_all): um
+  // membro não-dono não vê convites — essa consulta tolera a negação
+  // e devolve lista vazia em vez de derrubar a exportação inteira.
+  // Só esta consulta é tolerante; as demais continuam falhando fechado.
+  const inv = await db.from("household_invites").select("id, can_add, expires_at, used_by, used_at, created_by, created_at").eq("household_id", hid).order("created_at");
+  const invites = (inv.error ? [] : (inv.data ?? [])) as Record<string, unknown>[];
+  const aiRows = ((ai.data ?? []) as AiUsageRowLike[]);
   const profile = (prof.data as { email: string; monthly_income: number | null } | null) ?? null;
   const doc = buildAccountExport({
     profile,
@@ -679,14 +690,8 @@ export const exportAccountData: Handler = async (auth) => {
     fixedBills: ((fb.data ?? []) as Record<string, unknown>[]),
     installmentPlans: ((pl.data ?? []) as Record<string, unknown>[]),
     members: ((mem.data ?? []) as Record<string, unknown>[]),
-    invites: ((inv.data ?? []) as Record<string, unknown>[]),
-    aiUsage: {
-      totalCalls: aiRows.reduce((s, r) => s + Number(r.calls ?? 0), 0),
-      totalTokensIn: aiRows.reduce((s, r) => s + Number(r.tokens_in ?? 0), 0),
-      totalTokensOut: aiRows.reduce((s, r) => s + Number(r.tokens_out ?? 0), 0),
-      totalCostUsd: aiRows.reduce((s, r) => s + Number(r.cost_usd ?? 0), 0),
-      byMonth: aiRows as unknown as Record<string, unknown>[],
-    },
+    invites,
+    aiUsage: summarizeAiUsage(aiRows),
     auditLogs: ((au.data ?? []) as Record<string, unknown>[]),
   });
   return {

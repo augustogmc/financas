@@ -19,8 +19,71 @@ export interface AccountExportInput {
   installmentPlans: Record<string, unknown>[];
   members: Record<string, unknown>[];
   invites: Record<string, unknown>[];
-  aiUsage: { totalCalls: number; totalTokensIn: number; totalTokensOut: number; totalCostUsd: number; byMonth: Record<string, unknown>[] };
+  aiUsage: AiUsageSummary;
   auditLogs: Record<string, unknown>[];
+}
+
+/** Uma linha de ai_usage como vem do banco (migração 0003): uma linha
+ * por chamada, sem coluna de mês nem de contagem — o mês é o prefixo
+ * YYYY-MM de created_at. */
+export interface AiUsageRowLike {
+  created_at: string;
+  source: string;
+  model: string;
+  tokens_in: number | string;
+  tokens_out: number | string;
+  cost_usd: number | string;
+}
+
+export interface AiUsageMonthSummary {
+  month: string;
+  calls: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+}
+
+export interface AiUsageSummary {
+  totalCalls: number;
+  totalTokensIn: number;
+  totalTokensOut: number;
+  totalCostUsd: number;
+  byMonth: AiUsageMonthSummary[];
+}
+
+/** Agrupa as linhas de ai_usage por mês (v1.25.1: a tabela não tem
+ * coluna `month` nem `calls` — o agrupamento é feito aqui, em JS).
+ * Linhas sem created_at válido caem no mês "sem-data" em vez de
+ * quebrar a exportação. */
+export function summarizeAiUsage(rows: AiUsageRowLike[]): AiUsageSummary {
+  const byMonth = new Map<string, AiUsageMonthSummary>();
+  let totalTokensIn = 0;
+  let totalTokensOut = 0;
+  let totalCostUsd = 0;
+  for (const r of rows) {
+    const month = typeof r.created_at === "string" && /^\d{4}-\d{2}/.test(r.created_at)
+      ? r.created_at.slice(0, 7)
+      : "sem-data";
+    const tokensIn = Number(r.tokens_in ?? 0) || 0;
+    const tokensOut = Number(r.tokens_out ?? 0) || 0;
+    const costUsd = Number(r.cost_usd ?? 0) || 0;
+    totalTokensIn += tokensIn;
+    totalTokensOut += tokensOut;
+    totalCostUsd += costUsd;
+    const cur = byMonth.get(month) ?? { month, calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0 };
+    cur.calls += 1;
+    cur.tokens_in += tokensIn;
+    cur.tokens_out += tokensOut;
+    cur.cost_usd += costUsd;
+    byMonth.set(month, cur);
+  }
+  return {
+    totalCalls: rows.length,
+    totalTokensIn,
+    totalTokensOut,
+    totalCostUsd,
+    byMonth: [...byMonth.values()].sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0)),
+  };
 }
 
 /** Nome do arquivo exportado (app e bot usam o mesmo). */
@@ -58,7 +121,7 @@ export function stripSecrets(value: unknown): unknown {
  */
 export function buildAccountExport(input: AccountExportInput, exportedAt = new Date().toISOString()): Record<string, unknown> {
   const doc = {
-    version: "1.25.0",
+    version: "1.25.1",
     exportedAt,
     profile: input.profile ?? null,
     household: input.household ?? null,

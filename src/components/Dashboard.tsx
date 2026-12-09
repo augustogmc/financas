@@ -1370,10 +1370,10 @@ export default function Dashboard({ email }: { email: string }) {
               <p><strong>Excluir sua conta apaga seus dados. Não dá para desfazer.</strong></p>
               <p>
                 {members.length <= 1
-                  ? "Você é o único membro da casa: isso apaga todos os lançamentos, orçamentos, metas, contas fixas, parcelas, convites e a casa — e o login também é apagado."
+                  ? "Você é o único membro da casa: isso apaga todos os lançamentos, orçamentos, metas, contas fixas, parcelas, convites e a casa. O login não é apagado automaticamente — remova-o manualmente em Supabase > Authentication."
                   : household?.role === "owner"
-                    ? "Você é o dono da casa: a posse passa para o membro mais antigo e você sai da casa. Os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados — e o login também é apagado."
-                    : "Você sai da casa; os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados — e o login também é apagado."}
+                    ? "Você é o dono da casa: a posse passa para o membro mais antigo e você sai da casa. Os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados. O login não é apagado automaticamente — remova-o manualmente em Supabase > Authentication."
+                    : "Você sai da casa; os dados da casa ficam com os outros membros. Seu perfil, vínculo do Telegram e uso de IA são apagados. O login não é apagado automaticamente — remova-o manualmente em Supabase > Authentication."}
               </p>
               <p className="muted">Antes de excluir, exporte seus dados no botão ao lado — depois não há como recuperar.</p>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
