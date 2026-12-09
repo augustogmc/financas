@@ -87,13 +87,17 @@ import {
 import { detectRecurrences, recurrenceWindowStart, type Recurrence } from "../../../telegram-bot/src/recurrence.js";
 import { simulatePurchase as simulatePurchaseCalc } from "../../../telegram-bot/src/simulation.js";
 import {
+  computeProgress,
+  type OnboardingProgress,
+} from "../../../telegram-bot/src/onboardingProgress.js";
+import {
   formatInstallmentDescription,
   installmentDates,
   planProgress,
   splitAmount,
 } from "../../../telegram-bot/src/installments.js";
 
-export const BACKEND_VERSION = "1.19.1";
+export const BACKEND_VERSION = "1.20.0";
 
 export class HttpError extends Error {
   status: number;
@@ -1444,6 +1448,35 @@ export async function getOnboardingContext(auth: Authed): Promise<OnboardingCont
     })),
   };
 }
+
+// --- Onboarding progressivo (v1.20.0) -------------------------------------
+// Checklist de 5 passos (renda, Telegram vinculado, conta fixa,
+// orçamento, meta), lido com o JWT e RLS — leitura, como o
+// getOnboardingContext. O passo do Telegram é "existe vínculo em
+// telegram_links para o usuário": quem fala com o bot já está vinculado,
+// mas o app precisa saber se o vínculo existe.
+export const getOnboardingProgress: Handler = async (auth) => {
+  const { db, household } = auth;
+  const m = currentMonth();
+  const [prof, link, fb, bd, gl] = await Promise.all([
+    db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
+    db.from("telegram_links").select("user_id").eq("user_id", auth.userId).limit(1),
+    db.from("fixed_bills").select("id").eq("household_id", household.id).eq("is_active", true).limit(1),
+    db.from("budgets").select("id").eq("household_id", household.id).eq("month", m).limit(1),
+    db.from("goals").select("id").eq("household_id", household.id).limit(1),
+  ]);
+  const err = prof.error ?? link.error ?? fb.error ?? bd.error ?? gl.error;
+  if (err) throw new Error(err.message);
+  const income = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
+  const progress: OnboardingProgress = computeProgress({
+    hasIncome: income !== null,
+    hasTelegramLink: (link.data ?? []).length > 0,
+    fixedBills: (fb.data ?? []).length,
+    budgets: (bd.data ?? []).length,
+    goals: (gl.data ?? []).length,
+  });
+  return { entityType: "onboarding", entityId: null, result: progress };
+};
 
 // --- Renda mensal e salvamento do onboarding (v1.5) -----------------------
 // A renda é do USUÁRIO (profiles.monthly_income), não da casa: cada

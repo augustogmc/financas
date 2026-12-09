@@ -91,6 +91,10 @@ import {
   formatBillsList,
   type FixedBill,
 } from "./fixedBills.js";
+import {
+  formatProgress,
+  type OnboardingProgress,
+} from "./onboardingProgress.js";
 import { DailyUsageStore } from "./usage.js";
 import { estimateCostUsd } from "./pricing.js";
 import {
@@ -393,6 +397,18 @@ async function backendListFixedBills(jwt: string): Promise<FixedBill[]> {
   }
   const body = (await res.json()) as FixedBill[];
   return Array.isArray(body) ? body : [];
+}
+
+/** GET /api/onboarding/progress (v1.20.0 — checklist de configuração). */
+async function backendGetOnboardingProgress(jwt: string): Promise<OnboardingProgress> {
+  const res = await fetch(`${BACKEND_URL}/api/onboarding/progress`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `GET /api/onboarding/progress falhou (${res.status}).`);
+  }
+  return (await res.json()) as OnboardingProgress;
 }
 
 /** POST /api/fixed-bills/:id/pay (v1.12.0 — marcar como paga). */
@@ -1010,6 +1026,19 @@ bot.onText(/\/contas/, async (msg) => {
     await bot.sendMessage(msg.chat.id, formatBillsList(bills, today), keyboard.length > 0 ? { reply_markup: { inline_keyboard: keyboard } } : undefined);
   } catch (err) {
     await bot.sendMessage(msg.chat.id, err instanceof Error ? err.message : "Erro ao listar as contas fixas.");
+  }
+});
+
+bot.onText(/\/progresso/, async (msg) => {
+  if (!isAllowed(msg.chat.id)) return;
+  try {
+    const jwt = await getJwt();
+    const progress = await backendGetOnboardingProgress(jwt);
+    // Legado não tem o fluxo /configurar — o texto do próximo passo
+    // aponta para a aba do app, então não há botão aqui.
+    await bot.sendMessage(msg.chat.id, formatProgress(progress));
+  } catch (err) {
+    await bot.sendMessage(msg.chat.id, err instanceof Error ? err.message : "Erro ao consultar seu progresso.");
   }
 });
 

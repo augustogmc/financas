@@ -8,8 +8,7 @@ import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, Ins
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
 
-/** Projeção de saldo (v1.17.0): devolvida por GET /api/projection. */
-interface ProjectionData {
+/** Projeção de saldo (v1.17.0): devolvida por GET /api/projection. */interface ProjectionData {
   hasIncome: boolean;
   hasHistory: boolean;
   currentBalance: number;
@@ -47,6 +46,21 @@ interface RecurrenceData {
   category: string;
 }
 
+/** Onboarding progressivo (v1.20.0): devolvido por GET /api/onboarding/progress. */
+interface ProgressStepData {
+  key: string;
+  label: string;
+  done: boolean;
+  hint: string;
+  tab: Tab;
+}
+interface OnboardingProgressData {
+  done: number;
+  total: number;
+  steps: ProgressStepData[];
+  nextStep: ProgressStepData | null;
+}
+
 /** Chama a API do back-end com o JWT da sessão (rotas /api/* exigem Bearer). */
 async function apiFetch(path: string, init?: RequestInit): Promise<{ status: number; json: Record<string, unknown> }> {
   const { data: session } = await supabase.auth.getSession();
@@ -72,6 +86,8 @@ export default function Dashboard({ email }: { email: string }) {
   const [monthlyIncome, setMonthlyIncome] = useState<number | null>(null);
   // Projeção de saldo (v1.17.0): null até o GET /api/projection responder.
   const [projection, setProjection] = useState<ProjectionData | null>(null);
+  // Onboarding progressivo (v1.20.0): null até GET /api/onboarding/progress responder.
+  const [progress, setProgress] = useState<OnboardingProgressData | null>(null);
   // Simulação "posso comprar isso?" (v1.18.0): null até o usuário simular.
   const [simAmount, setSimAmount] = useState("");
   const [simDesc, setSimDesc] = useState("");
@@ -174,7 +190,7 @@ export default function Dashboard({ email }: { email: string }) {
     setLoading(true); setError("");
     const { data: sess } = await supabase.auth.getSession();
     const uid = sess.session?.user.id ?? "";
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
@@ -183,6 +199,7 @@ export default function Dashboard({ email }: { email: string }) {
       supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
       apiFetch("/api/projection"),
       apiFetch("/api/recurrences"),
+      apiFetch("/api/onboarding/progress"),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -198,6 +215,8 @@ export default function Dashboard({ email }: { email: string }) {
       setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
       const pj = projRes.json as Partial<ProjectionData>;
       if (typeof pj.projected3 === "number") setProjection(pj as ProjectionData);
+      const pg = progRes.json as Partial<OnboardingProgressData>;
+      if (typeof pg.done === "number" && Array.isArray(pg.steps)) setProgress(pg as OnboardingProgressData);
     }
     setLoading(false);
   }, [month]);
@@ -613,6 +632,36 @@ export default function Dashboard({ email }: { email: string }) {
                     )}
                   </p>
                   <p className="muted">Renda {brl(monthlyIncome)} − já gasto {brl(totalDespesas)} − contas a pagar {brl(unpaid)} · {daysLeft} {daysLeft === 1 ? "dia restante" : "dias restantes"} no mês.</p>
+                </>
+              );
+            })()}
+          </div>
+          <div className="card">
+            <h2>Seu progresso</h2>
+            {(() => {
+              // Enquanto carrega, o progresso ainda é null — não mostrar
+              // erro antes dos dados chegarem (mesmo padrão da projeção).
+              if (progress === null) {
+                return loading
+                  ? <p className="muted">Carregando…</p>
+                  : <p className="muted">Não consegui carregar seu progresso.</p>;
+              }
+              if (progress.done >= progress.total) {
+                return <p><strong>Tudo configurado ✅</strong> — {progress.done} de {progress.total} passos.</p>;
+              }
+              return (
+                <>
+                  <p style={{ fontSize: 20, margin: "4px 0" }}><strong>{progress.done} de {progress.total} passos</strong></p>
+                  <div className="bar"><div style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
+                  {progress.steps.map((s) => (
+                    <p key={s.key} style={{ margin: "6px 0" }}>
+                      {s.done ? "✅ " : "○ "}
+                      {s.done ? s.label : (
+                        <button type="button" onClick={() => setTab(s.tab)} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "inherit", font: "inherit", textDecoration: "underline" }}>{s.label}</button>
+                      )}
+                    </p>
+                  ))}
+                  {progress.nextStep && <p className="muted">Próximo passo: {progress.nextStep.hint}.</p>}
                 </>
               );
             })()}

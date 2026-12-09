@@ -196,6 +196,10 @@ import {
   type RadarTransaction,
 } from "../../../telegram-bot/src/radar.js";
 import {
+  formatProgress,
+  type OnboardingProgress,
+} from "../../../telegram-bot/src/onboardingProgress.js";
+import {
   billsToRemind,
   formatBillsList,
   type FixedBill,
@@ -236,6 +240,7 @@ import {
   getKnownIdentifiers,
   getMonthData,
   getOnboardingContext,
+  getOnboardingProgress,
   getOnboardingState,
   getProjection,
   getRecurrences,
@@ -1463,6 +1468,19 @@ async function handleCallback(cfg: BotConfig, auth: Authed, jwt: string, query: 
 // Contas fixas (v1.12.0): /contas lista as contas com [Pagar] nas que
 // vencem; fb:pay registra o pagamento (cria a despesa, auditado);
 // fb:remind manda o lembrete na hora para a própria casa.
+// Onboarding progressivo (v1.20.0): /progresso mostra o checklist de 5
+// passos, determinístico e sem IA. O botão leva ao /configurar (callback
+// "ob:start", o mesmo do "Começar" da oferta de onboarding) quando ainda
+// falta algum passo.
+async function handleProgressCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
+  const { result } = await getOnboardingProgress(auth, {}, {});
+  const progress = result as OnboardingProgress;
+  const keyboard = progress.nextStep
+    ? [[{ text: "⚙️ Configurar agora", callback_data: "ob:start" }]]
+    : undefined;
+  await sendMessage(cfg, chatId, formatProgress(progress), keyboard);
+}
+
 async function handleFixedBillsCommand(cfg: BotConfig, auth: Authed, chatId: number): Promise<void> {
   const { result } = await listFixedBills(auth, {}, {});
   const bills = (result ?? []) as FixedBill[];
@@ -1823,7 +1841,7 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
     cfg,
     chatId,
     "Vinculado! ✅\n\nAgora envie um gasto por texto, foto da nota, áudio ou o extrato (PDF, CSV, OFX ou TXT) — por exemplo: “gastei 45 no mercado”. Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas sobre o mês, como “quanto gastei esse mês?”.\n\n" +
-      "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence."
+      "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence. /progresso — seu checklist de configuração."
   );
   // Oferece o onboarding (v1.5) na primeira vez que vincula — só para
   // quem pode adicionar; quem só consulta recebe a recusa ao tentar
@@ -1909,7 +1927,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         chatId,
         "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
           "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
-          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence."
+          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence. /progresso — seu checklist de configuração."
       );
       return;
     }
@@ -1917,7 +1935,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendMessage(
         cfg,
         chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence. /progresso mostra seu checklist de configuração.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
       );
       return;
     }
@@ -1936,6 +1954,10 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     }
     if (command === "/contas") {
       await handleFixedBillsCommand(cfg, auth, chatId);
+      return;
+    }
+    if (command === "/progresso") {
+      await handleProgressCommand(cfg, auth, chatId);
       return;
     }
     if (command) return; // outro comando: ignora em silêncio.
