@@ -2,6 +2,7 @@
   "dependencies": {
     "@google/genai": "^1.52.0",
     "@supabase/supabase-js": "^2.47.0",
+    "lucide-react": "^1.89.0",
     "next": "^15.1.0",
     "pdf-parse": "^2.4.5",
     "react": "^19.0.0",
@@ -9,7 +10,7 @@
     "tesseract.js": "^7.0.0",
     "zod": "^3.25.76"
   },
-  "description": "Gerenciamento financeiro pessoal em pt-BR/BRL \u2014 Next.js na Vercel + Supabase com RLS. Back-end e bot do Telegram como fun\u00e7\u00f5es serverless na Vercel; a IA s\u00f3 acessa os dados pelo back-end, com o JWT do usu\u00e1rio, nunca direto no Supabase.",
+  "description": "Gerenciamento financeiro pessoal em pt-BR/BRL — Next.js na Vercel + Supabase com RLS. Back-end e bot do Telegram como funções serverless na Vercel; a IA só acessa os dados pelo back-end, com o JWT do usuário, nunca direto no Supabase.",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
@@ -28,5 +29,5 @@
     "start": "next start",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.27.0"
+  "version": "1.28.0"
 }

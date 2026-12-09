@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { supabase, createEphemeralClient } from "@/lib/supabase";
+import { Check, CheckCircle2, KeyRound } from "lucide-react";
 
 interface InviteInfo {
   household_id: string;
@@ -121,7 +122,7 @@ export default function ConvitePage() {
         <div className="card">
           {accepted ? (
             <>
-              <h2>Você entrou na casa! ✅</h2>
+              <h2><CheckCircle2 size={20} className="ic" color="var(--green)" /> Você entrou na casa!</h2>
               <p>
                 Agora você faz parte de “{acceptedName}”
                 {info.can_add ? " e pode adicionar lançamentos." : " e só pode consultar os dados."}
@@ -138,8 +139,8 @@ export default function ConvitePage() {
                 <label>Sua senha do app</label>
                 <input type="password" required minLength={6} value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Senha do app" autoComplete="current-password" />
                 <div style={{ marginTop: 12 }}>
-                  <button type="submit" disabled={linkLoading}>
-                    {linkLoading ? "Gerando…" : "Gerar código e abrir o Telegram"}
+                  <button type="submit" className="btn-ic" disabled={linkLoading}>
+                    <KeyRound size={16} /> {linkLoading ? "Gerando…" : "Gerar código e abrir o Telegram"}
                   </button>
                 </div>
               </form>
@@ -190,8 +191,8 @@ export default function ConvitePage() {
                 loggedIn ? (
                   <>
                     <p className="muted">Você está logado como {email}.</p>
-                    <button onClick={() => void accept()} disabled={accepting}>
-                      {accepting ? "Aceitando…" : "Aceitar convite"}
+                    <button className="btn-ic" onClick={() => void accept()} disabled={accepting}>
+                      <Check size={16} /> {accepting ? "Aceitando…" : "Aceitar convite"}
                     </button>
                   </>
                 ) : (

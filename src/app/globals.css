@@ -39,6 +39,13 @@ input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1;
 .tabs { display:flex; gap:8px; flex-wrap:wrap; margin: 16px 0; }
 .tabs button { background: var(--ghost-bg); color:var(--text); border:1px solid var(--border); font-weight: 400; }
 .tabs button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+/* v1.28.0 — ícones de linha (lucide): alinhamento do svg com o texto.
+   .tabs button e .btn-ic usam inline-flex com gap; .ic alinha o ícone
+   inline dentro de frases (marcas de status). currentColor herda a cor
+   do botão/texto — funciona nos dois temas sem ajuste por tema. */
+.tabs button { display: inline-flex; align-items: center; gap: 6px; }
+.btn-ic { display: inline-flex; align-items: center; gap: 6px; }
+.ic { vertical-align: -3px; }
 table { width:100%; border-collapse: collapse; }
 td, th { padding:8px 4px; border-bottom:1px solid var(--border); text-align:left; font-size:.95rem; }
 @media (max-width: 600px) { .stat b { font-size: 1.15rem; } }

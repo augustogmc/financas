@@ -7,8 +7,22 @@ import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/li
 import { computeGoalProgress, formatDateBr, goalProgressDetail } from "../../telegram-bot/src/goalProgress.js";
 import { formatMonthlyReport, type MonthlyReport } from "../../telegram-bot/src/monthlyReport.js";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
+import { ArrowLeftRight, Calculator, CalendarClock, Check, CheckCircle2, Circle, CreditCard, Download, KeyRound, LayoutDashboard, Link2, Moon, Plus, Save, ScrollText, Sun, Target, UserCog, Users, Wallet, X, type LucideIcon } from "lucide-react";
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
+
+/** Abas com ícone de linha (v1.28.0, lucide): rótulos inalterados. */
+const TAB_META: { id: Tab; label: string; Icon: LucideIcon }[] = [
+  { id: "resumo", label: "Resumo", Icon: LayoutDashboard },
+  { id: "lancamentos", label: "Lançamentos", Icon: ArrowLeftRight },
+  { id: "orcamentos", label: "Orçamentos", Icon: Wallet },
+  { id: "metas", label: "Metas de economia", Icon: Target },
+  { id: "contas-fixas", label: "Contas fixas", Icon: CalendarClock },
+  { id: "parcelas", label: "Parcelas", Icon: CreditCard },
+  { id: "auditoria", label: "Auditoria", Icon: ScrollText },
+  { id: "casa", label: "Casa", Icon: Users },
+  { id: "conta", label: "Conta", Icon: UserCog },
+];
 
 /** Projeção de saldo (v1.17.0): devolvida por GET /api/projection. */interface ProjectionData {
   hasIncome: boolean;
@@ -775,7 +789,7 @@ export default function Dashboard({ email }: { email: string }) {
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div><h1 style={{ margin: 0 }}>Gerenciamento Financeiro</h1><p className="muted" style={{ margin: "4px 0" }}>{email}</p></div>
         <div className="row">
-          <button className="ghost" onClick={toggleTheme}>{theme === "dark" ? "☀️ Claro" : "🌙 Escuro"}</button>
+          <button className="ghost btn-ic" onClick={toggleTheme}>{theme === "dark" ? <><Sun size={16} /> Claro</> : <><Moon size={16} /> Escuro</>}</button>
           <button className="ghost" onClick={signOut}>Sair</button>
         </div>
       </div>
@@ -788,9 +802,9 @@ export default function Dashboard({ email }: { email: string }) {
       </div>
 
       <nav className="tabs">
-        {(["resumo", "lancamentos", "orcamentos", "metas", "contas-fixas", "parcelas", "auditoria", "casa", "conta"] as Tab[]).map((t) => (
-          <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {t === "resumo" ? "Resumo" : t === "lancamentos" ? "Lançamentos" : t === "orcamentos" ? "Orçamentos" : t === "metas" ? "Metas de economia" : t === "contas-fixas" ? "Contas fixas" : t === "parcelas" ? "Parcelas" : t === "auditoria" ? "Auditoria" : t === "casa" ? "Casa" : "Conta"}
+        {TAB_META.map(({ id, label, Icon }) => (
+          <button key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
+            <Icon size={17} /> {label}
           </button>
         ))}
       </nav>
@@ -852,7 +866,7 @@ export default function Dashboard({ email }: { email: string }) {
                   : <p className="muted">Não consegui carregar seu progresso.</p>;
               }
               if (progress.done >= progress.total) {
-                return <p><strong>Tudo configurado ✅</strong> — {progress.done} de {progress.total} passos.</p>;
+                return <p><strong><CheckCircle2 size={17} className="ic" color="var(--green)" /> Tudo configurado</strong> — {progress.done} de {progress.total} passos.</p>;
               }
               return (
                 <>
@@ -860,7 +874,7 @@ export default function Dashboard({ email }: { email: string }) {
                   <div className="bar"><div style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
                   {progress.steps.map((s) => (
                     <p key={s.key} style={{ margin: "6px 0" }}>
-                      {s.done ? "✅ " : "○ "}
+                      {s.done ? <CheckCircle2 size={16} className="ic" color="var(--green)" /> : <Circle size={16} className="ic" color="var(--muted)" />}{" "}
                       {s.done ? s.label : (
                         <button type="button" onClick={() => setTab(s.tab)} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "inherit", font: "inherit", textDecoration: "underline" }}>{s.label}</button>
                       )}
@@ -907,7 +921,7 @@ export default function Dashboard({ email }: { email: string }) {
               <input value={simAmount} onChange={(e) => setSimAmount(e.target.value)} placeholder="Valor (R$)" inputMode="decimal" style={{ width: 130 }} />
               <input value={simDesc} onChange={(e) => setSimDesc(e.target.value)} placeholder="Descrição (opcional)" style={{ width: 170 }} />
               <label>Parcelas <input type="number" min={1} max={48} value={simCount} onChange={(e) => setSimCount(e.target.value)} style={{ width: 64 }} /></label>
-              <button type="submit" disabled={simLoading}>Simular</button>
+              <button type="submit" className="btn-ic" disabled={simLoading}><Calculator size={16} /> Simular</button>
             </form>
             {simMsg && <p className="neg">{simMsg}</p>}
             {simResult && (() => {
@@ -918,9 +932,9 @@ export default function Dashboard({ email }: { email: string }) {
               const head = simDesc.trim() ? `${simDesc.trim()} — ` : "";
               if (r.fits) {
                 return r.installments === 1 ? (
-                  <p>{head}Cabe ✅ — Sobram <strong>{brl(r.remainingMonth)}</strong> no mês (<strong>{brl(r.remainingDay)}</strong> por dia) depois da compra.</p>
+                  <p>{head}Cabe <Check size={16} className="ic" color="var(--green)" /> — Sobram <strong>{brl(r.remainingMonth)}</strong> no mês (<strong>{brl(r.remainingDay)}</strong> por dia) depois da compra.</p>
                 ) : (
-                  <p>{head}Cabe ✅ — Parcela de <strong>{brl(r.installmentAmount)}</strong>/mês · saldo em 12 meses ficaria <strong>{brl(r.projected12WithPlan)}</strong>.</p>
+                  <p>{head}Cabe <Check size={16} className="ic" color="var(--green)" /> — Parcela de <strong>{brl(r.installmentAmount)}</strong>/mês · saldo em 12 meses ficaria <strong>{brl(r.projected12WithPlan)}</strong>.</p>
                 );
               }
               const suggestion = r.suggestedInstallments !== null
@@ -929,7 +943,7 @@ export default function Dashboard({ email }: { email: string }) {
                   ? <>Nem em 48x cabe — o saldo em 12 meses ficaria <strong className="neg">{brl(r.projected12At48)}</strong>.</>
                   : null;
               return (
-                <p>{head}Não cabe ❌ — {r.installments === 1
+                <p>{head}Não cabe <X size={16} className="ic" color="var(--red)" /> — {r.installments === 1
                   ? <>Faltam <strong>{brl(-r.remainingMonth)}</strong> no mês para comprar à vista.</>
                   : <>Em {r.installments}x o saldo em 12 meses ficaria <strong className="neg">{brl(r.projected12WithPlan)}</strong>.</>
                 } {suggestion}</p>
@@ -988,7 +1002,7 @@ export default function Dashboard({ email }: { email: string }) {
               {fCategory === "__custom" && (<><label>Categoria personalizada</label><input value={fCustomCategory} onChange={(e) => setFCustomCategory(e.target.value)} placeholder="Ex.: Pet" /></>)}
               <label>Descrição</label>
               <input required value={fDesc} onChange={(e) => setFDesc(e.target.value)} placeholder="Ex.: Supermercado" />
-              <div style={{ marginTop: 12 }}><button type="submit">Adicionar</button></div>
+              <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Plus size={16} /> Adicionar</button></div>
             </form>
           </div>
           )}
@@ -1041,7 +1055,7 @@ export default function Dashboard({ email }: { email: string }) {
                     )}
                     <span className={splitRemainingCents === 0 ? "pos" : "neg"}>
                       {splitRemainingCents === 0
-                        ? "Soma fecha ✅"
+                        ? <>Soma fecha <Check size={16} className="ic" color="var(--green)" /></>
                         : splitRemainingCents > 0
                           ? `Restam ${brl(splitRemainingCents / 100)}`
                           : `Passou ${brl(-splitRemainingCents / 100)}`}
@@ -1049,7 +1063,7 @@ export default function Dashboard({ email }: { email: string }) {
                   </div>
                   {splitMsg && <p className="neg">{splitMsg}</p>}
                   <div className="row">
-                    <button type="submit" disabled={!splitReady || splitLoading}>{splitLoading ? "Dividindo…" : "Confirmar divisão"}</button>
+                    <button type="submit" className="btn-ic" disabled={!splitReady || splitLoading}>{splitLoading ? "Dividindo…" : <><Check size={16} /> Confirmar divisão</>}</button>
                     <button type="button" className="ghost" onClick={() => { setSplitTx(null); setSplitParts([]); setSplitMsg(""); }}>Cancelar</button>
                   </div>
                 </form>
@@ -1069,7 +1083,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div><label>Categoria</label><select value={bCategory} onChange={(e) => setBCategory(e.target.value)}>{DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
                 <div><label>Limite mensal (R$)</label><input inputMode="decimal" required placeholder="0,00" value={bLimit} onChange={(e) => setBLimit(e.target.value)} /></div>
               </div>
-              <div style={{ marginTop: 12 }}><button type="submit">Salvar limite</button></div>
+              <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Save size={16} /> Salvar limite</button></div>
             </form>
           </div>
           )}
@@ -1105,7 +1119,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div><label>Valor alvo (R$)</label><input inputMode="decimal" required placeholder="0,00" value={gTarget} onChange={(e) => setGTarget(e.target.value)} /></div>
                 <div><label>Prazo (opcional)</label><input type="date" value={gDeadline} onChange={(e) => setGDeadline(e.target.value)} /></div>
               </div>
-              <div style={{ marginTop: 12 }}><button type="submit">Criar meta</button></div>
+              <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Plus size={16} /> Criar meta</button></div>
             </form>
           </div>
           )}
@@ -1151,7 +1165,7 @@ export default function Dashboard({ email }: { email: string }) {
               <div key={r.name} style={{ margin: "12px 0" }}>
                 <div className="row" style={{ justifyContent: "space-between" }}>
                   <span><strong>{r.name}</strong> — {brl(Number(r.amount))}/mês · todo dia {r.day} (visto em {r.months} meses)</span>
-                  {canWrite && <button onClick={() => void createFixedBillFromRecurrence(r)}>Criar conta fixa</button>}
+                  {canWrite && <button className="btn-ic" onClick={() => void createFixedBillFromRecurrence(r)}><Plus size={16} /> Criar conta fixa</button>}
                 </div>
               </div>
             ))}
@@ -1167,7 +1181,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div><label>Dia do vencimento</label><input inputMode="numeric" required placeholder="10" value={fbDueDay} onChange={(e) => setFbDueDay(e.target.value.replace(/\D/g, "").slice(0, 2))} /></div>
                 <div><label>Categoria</label><select value={fbCategory} onChange={(e) => setFbCategory(e.target.value)}>{DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
               </div>
-              <div style={{ marginTop: 12 }}><button type="submit">Salvar conta fixa</button></div>
+              <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Save size={16} /> Salvar conta fixa</button></div>
             </form>
             <p className="muted">Todo dia de manhã o bot avisa no Telegram as contas que vencem nos próximos 3 dias ou já venceram e ainda não foram pagas no mês.</p>
             {fbMsg && <p>{fbMsg}</p>}
@@ -1219,7 +1233,7 @@ export default function Dashboard({ email }: { email: string }) {
                 <div><label>Data da 1ª parcela</label><input type="date" required value={ipStartDate} onChange={(e) => setIpStartDate(e.target.value)} /></div>
                 <div><label>Categoria</label><select value={ipCategory} onChange={(e) => setIpCategory(e.target.value)}>{DEFAULT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
               </div>
-              <div style={{ marginTop: 12 }}><button type="submit">Salvar parcelamento</button></div>
+              <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Save size={16} /> Salvar parcelamento</button></div>
             </form>
             <p className="muted">Cada parcela vira um lançamento de despesa no mês certo, com a descrição “(i/N)”. A última parcela absorve o resto do arredondamento.</p>
             {ipMsg && <p>{ipMsg}</p>}
@@ -1298,7 +1312,7 @@ export default function Dashboard({ email }: { email: string }) {
                   <option value="add">Pode adicionar (lançar gastos, editar e excluir)</option>
                   <option value="view">Só consultar (vê tudo, não altera nada)</option>
                 </select>
-                <div style={{ marginTop: 12 }}><button type="submit">Gerar link de convite</button></div>
+                <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Link2 size={16} /> Gerar link de convite</button></div>
               </form>
               {inviteUrl && (
                 <>
@@ -1326,7 +1340,7 @@ export default function Dashboard({ email }: { email: string }) {
             <label>Confirmar nova senha</label>
             <input type="password" required minLength={6} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
             {passMsg && <p>{passMsg}</p>}
-            <div style={{ marginTop: 12 }}><button type="submit">Trocar senha</button></div>
+            <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><KeyRound size={16} /> Trocar senha</button></div>
           </form>
         </div>
 
@@ -1340,7 +1354,7 @@ export default function Dashboard({ email }: { email: string }) {
           <form onSubmit={saveIncome}>
             <label>Renda mensal (R$)</label>
             <input inputMode="decimal" required placeholder="0,00" value={incomeInput} onChange={(e) => setIncomeInput(e.target.value)} />
-            <div style={{ marginTop: 12 }}><button type="submit">Salvar renda</button></div>
+            <div style={{ marginTop: 12 }}><button type="submit" className="btn-ic"><Save size={16} /> Salvar renda</button></div>
           </form>
           {incomeMsg && <p>{incomeMsg}</p>}
         </div>
@@ -1362,8 +1376,8 @@ export default function Dashboard({ email }: { email: string }) {
             <label>Sua senha do app</label>
             <input type="password" required minLength={6} value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Senha do app" autoComplete="current-password" />
             <div style={{ marginTop: 12 }}>
-              <button type="submit" disabled={linkLoading}>
-                {linkLoading ? "Gerando…" : "Gerar código de vínculo"}
+              <button type="submit" className="btn-ic" disabled={linkLoading}>
+                <KeyRound size={16} /> {linkLoading ? "Gerando…" : "Gerar código de vínculo"}
               </button>
             </div>
           </form>
@@ -1399,8 +1413,8 @@ export default function Dashboard({ email }: { email: string }) {
             e auditoria — sem senhas nem tokens.
           </p>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button onClick={() => void exportAccount()} disabled={accountExportLoading}>
-              {accountExportLoading ? "Exportando…" : "Exportar todos os meus dados"}
+            <button className="btn-ic" onClick={() => void exportAccount()} disabled={accountExportLoading}>
+              <Download size={16} /> {accountExportLoading ? "Exportando…" : "Exportar todos os meus dados"}
             </button>
             <button className="ghost" onClick={() => { setDeleteMsg(""); setDeleteConfirm(true); }}>
               Excluir minha conta
