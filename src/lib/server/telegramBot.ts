@@ -242,6 +242,7 @@ import {
   getImportDraft,
   getKnownIdentifiers,
   getMonthData,
+  getMonthlyReport,
   getOnboardingContext,
   getOnboardingProgress,
   getOnboardingState,
@@ -1111,6 +1112,16 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
       const { result } = await getGoalProgress(auth, {}, {});
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], goalProgress: result as MonthTotals["goalProgress"] };
       await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
+      return;
+    }
+    // v1.23.0: relatório mensal usa o getMonthlyReport (não o
+    // getMonthData) e respeita o mês nomeado na pergunta ("relatório
+    // de novembro" -> novembro do ano atual; sem mês, o mês atual).
+    if (query.kind === "monthly_report") {
+      const reportMonth = query.month ?? currentMonth();
+      const { result } = await getMonthlyReport(auth, { month: reportMonth }, {});
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], monthlyReport: result as MonthTotals["monthlyReport"] };
+      await sendMessage(cfg, chatId, formatQueryAnswer(query, reportMonth, totals));
       return;
     }
     const { result } = await getMonthData(auth, { month }, {});

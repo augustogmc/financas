@@ -102,8 +102,12 @@ import {
   type GoalInput,
   type GoalProgress,
 } from "../../../telegram-bot/src/goalProgress.js";
+import {
+  buildMonthlyReport,
+  type MonthlyReportTx,
+} from "../../../telegram-bot/src/monthlyReport.js";
 
-export const BACKEND_VERSION = "1.22.0";
+export const BACKEND_VERSION = "1.23.0";
 
 export class HttpError extends Error {
   status: number;
@@ -574,6 +578,28 @@ export const getGoalProgress: Handler = async (auth) => {
     entityType: "goal_progress",
     entityId: null,
     result: { hasIncome, monthlyNet, goals },
+  };
+};
+
+/** Relatório mensal em formato recibo (v1.23.0): leitura
+ * determinística, sem IA — reusa o getMonthData (lançamentos do mês)
+ * + os nomes das contas fixas da casa para contar os pagamentos.
+ * Viewer pode consultar; nada é salvo. */
+export const getMonthlyReport: Handler = async (auth, body) => {
+  const { month } = monthDataSchema.parse(body ?? {});
+  const m = month ?? currentMonth();
+  const { result: md } = await getMonthData(auth, { month: m }, {});
+  const { data: fb, error } = await auth.db
+    .from("fixed_bills")
+    .select("name")
+    .eq("household_id", auth.household.id);
+  if (error) throw new Error(error.message);
+  const names = new Set(((fb ?? []) as { name: string }[]).map((b) => normalizeName(b.name)));
+  const txs = ((md as { transactions: MonthlyReportTx[] }).transactions ?? []) as MonthlyReportTx[];
+  return {
+    entityType: "monthly_report",
+    entityId: null,
+    result: buildMonthlyReport({ month: m, transactions: txs, fixedBillNames: names }),
   };
 };
 

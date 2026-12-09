@@ -5,6 +5,7 @@ import { supabase, createEphemeralClient } from "@/lib/supabase";
 import { addMonths, brl, monthKey, monthLabel, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES, isEssentialCategory } from "@/lib/categories";
 import { computeGoalProgress, formatDateBr, goalProgressDetail } from "../../telegram-bot/src/goalProgress.js";
+import { formatMonthlyReport, type MonthlyReport } from "../../telegram-bot/src/monthlyReport.js";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
 
 type Tab = "resumo" | "lancamentos" | "orcamentos" | "metas" | "auditoria" | "conta" | "casa" | "contas-fixas" | "parcelas";
@@ -89,6 +90,8 @@ export default function Dashboard({ email }: { email: string }) {
   const [projection, setProjection] = useState<ProjectionData | null>(null);
   // Onboarding progressivo (v1.20.0): null até GET /api/onboarding/progress responder.
   const [progress, setProgress] = useState<OnboardingProgressData | null>(null);
+  // Relatório mensal em recibo (v1.23.0): null até GET /api/monthly-report responder.
+  const [monthlyReport, setMonthlyReport] = useState<MonthlyReport | null>(null);
   // Simulação "posso comprar isso?" (v1.18.0): null até o usuário simular.
   const [simAmount, setSimAmount] = useState("");
   const [simDesc, setSimDesc] = useState("");
@@ -239,7 +242,7 @@ export default function Dashboard({ email }: { email: string }) {
     setLoading(true); setError("");
     const { data: sess } = await supabase.auth.getSession();
     const uid = sess.session?.user.id ?? "";
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes] = await Promise.all([
+    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes, repRes] = await Promise.all([
       supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
       supabase.from("budgets").select("*").eq("month", month),
       supabase.from("goals").select("*").order("created_at", { ascending: true }),
@@ -249,6 +252,7 @@ export default function Dashboard({ email }: { email: string }) {
       apiFetch("/api/projection"),
       apiFetch("/api/recurrences"),
       apiFetch("/api/onboarding/progress"),
+      apiFetch(`/api/monthly-report?month=${month}`),
     ]);
     const err = e1 ?? e2 ?? e3 ?? e4;
     if (err) setError(err.message);
@@ -266,6 +270,8 @@ export default function Dashboard({ email }: { email: string }) {
       if (typeof pj.projected3 === "number") setProjection(pj as ProjectionData);
       const pg = progRes.json as Partial<OnboardingProgressData>;
       if (typeof pg.done === "number" && Array.isArray(pg.steps)) setProgress(pg as OnboardingProgressData);
+      const rep = repRes.json as Partial<MonthlyReport>;
+      if (typeof rep.month === "string" && typeof rep.balance === "number") setMonthlyReport(rep as MonthlyReport);
     }
     setLoading(false);
   }, [month]);
@@ -779,6 +785,19 @@ export default function Dashboard({ email }: { email: string }) {
                   : <>Em {r.installments}x o saldo em 12 meses ficaria <strong className="neg">{brl(r.projected12WithPlan)}</strong>.</>
                 } {suggestion}</p>
               );
+            })()}
+          </div>
+          <div className="card">
+            <h2>Relatório mensal</h2>
+            {(() => {
+              // Enquanto carrega, o relatório ainda é null — não mostrar
+              // erro antes dos dados chegarem (mesmo padrão da projeção).
+              if (monthlyReport === null) {
+                return loading
+                  ? <p className="muted">Carregando…</p>
+                  : <p className="muted">Não consegui carregar o relatório.</p>;
+              }
+              return <pre className="receipt">{formatMonthlyReport(monthlyReport, todayISO())}</pre>;
             })()}
           </div>
           <div className="card">

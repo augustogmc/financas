@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { formatBRL } from "../src/parse.js";
 import { isEssentialCategory } from "../src/categories.js";
 import {
+  detectMonthlyReport,
   detectQuery,
   detectSimulation,
   detectSmallTalk,
@@ -598,4 +599,62 @@ test("dividir lançamento no bot: detecta o pedido e orienta para o app (v1.21.0
   assert.equal(detectSplitRequest("gastei 45 no mercado"), false);
   assert.equal(detectSplitRequest("quanto gastei esse mês?"), false);
   assert.match(splitRequestText(), /no app, na aba Lançamentos/);
+});
+
+test("relatório mensal: detecção e mês nomeado (v1.23.0)", () => {
+  // Sem mês: mês atual (null).
+  assert.deepEqual(detectMonthlyReport("relatório do mês"), { kind: "monthly_report", month: null });
+  assert.deepEqual(detectMonthlyReport("meu relatório mensal"), { kind: "monthly_report", month: null });
+  assert.deepEqual(detectMonthlyReport("quanto foi o mês?"), { kind: "monthly_report", month: null });
+  assert.deepEqual(detectMonthlyReport("resumo do mês em recibo"), { kind: "monthly_report", month: null });
+  // Mês nomeado: aquele mês do ano atual (o ano vem de todayBrasilia()).
+  const year = new Date().getFullYear();
+  assert.deepEqual(detectMonthlyReport("relatório de dezembro"), {
+    kind: "monthly_report",
+    month: `${year}-12`,
+  });
+  assert.deepEqual(detectMonthlyReport("relatório de novembro"), {
+    kind: "monthly_report",
+    month: `${year}-11`,
+  });
+  // Não é relatório: perguntas de gasto e lançamentos passam longe.
+  assert.equal(detectMonthlyReport("quanto gastei esse mês?"), null);
+  assert.equal(detectMonthlyReport("gastei 45 no mercado"), null);
+  assert.equal(detectMonthlyReport("qual meu saldo?"), null);
+});
+
+test("relatório mensal: detectQuery roteia antes do fluxo de gasto (v1.23.0)", () => {
+  assert.deepEqual(detectQuery("relatório de dezembro"), {
+    kind: "monthly_report",
+    month: `${new Date().getFullYear()}-12`,
+  });
+  assert.deepEqual(detectQuery("relatório do mês"), { kind: "monthly_report", month: null });
+});
+
+test("relatório mensal: resposta é o recibo formatado (v1.23.0)", () => {
+  const report: MonthTotals["monthlyReport"] = {
+    month: "2026-12",
+    totalReceitas: 4800,
+    totalDespesas: 380,
+    incomeByCategory: [{ category: "Salário", total: 4800 }],
+    expenseByCategory: [
+      { category: "Alimentação", total: 300 },
+      { category: "Lazer e entretenimento", total: 80 },
+    ],
+    essentials: 300,
+    nonEssentials: 80,
+    fixedBillsPaid: { count: 0, total: 0 },
+    installments: { count: 0, total: 0 },
+    balance: 4420,
+  };
+  const totals: MonthTotals = { ...TOTALS, monthlyReport: report };
+  const answer = formatQueryAnswer({ kind: "monthly_report", month: "2026-12" }, "2026-12", totals, "2026-12-09");
+  assert.match(answer, /RECIBO — dezembro 2026/);
+  assert.match(answer, new RegExp(`RECEITAS — ${formatBRL(4800).replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}`));
+  assert.match(answer, new RegExp(`SALDO DO MÊS — ${formatBRL(4420).replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}`));
+  // Sem relatório carregado: pede para tentar de novo, sem quebrar.
+  assert.match(
+    formatQueryAnswer({ kind: "monthly_report", month: null }, "2026-12", TOTALS, "2026-12-09"),
+    /Não consegui montar o relatório/
+  );
 });

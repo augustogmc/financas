@@ -11,6 +11,7 @@
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "./categories.js";
 import { findGoalByName, goalProgressLine, type GoalProgressResult } from "./goalProgress.js";
 import { parseInstallmentMention } from "./installments.js";
+import { formatMonthlyReport, type MonthlyReport } from "./monthlyReport.js";
 import { formatBRL, parseAmount, todayBrasilia } from "./parse.js";
 import { computeProjection, type ProjectionResult } from "./projection.js";
 import { essentialsPaceLine } from "./radar.js";
@@ -107,6 +108,7 @@ export type MonthQuery =
   | { kind: "projection" }
   | { kind: "simulate_purchase"; amount: number | null; installments: number; description: string | null }
   | { kind: "goal_progress"; goalName: string | null }
+  | { kind: "monthly_report"; month: string | null }
   | { kind: "category_spent"; category: string };
 
 /** Nome da meta citada depois do gatilho ("para a meta viagem teste"
@@ -146,6 +148,42 @@ export function detectGoalProgress(text: string): MonthQuery | null {
   m = /quanto preciso guardar por mes\b\s*(.*)/.exec(n);
   if (m) return { kind: "goal_progress", goalName: extractGoalName(m[1]) };
   return null;
+}
+
+/**
+ * v1.23.0: detecção do relatório mensal em recibo — ANTES do guarda
+ * de dígitos do detectQuery, como os demais detectores. Casa com
+ * "relatório de dezembro", "relatório do mês", "meu relatório mensal",
+ * "resumo do mês em recibo" e "quanto foi o mês?". Com mês nomeado
+ * (janeiro..dezembro) devolve aquele mês do ano atual; sem mês, null
+ * (o bot usa o mês atual). "deste mês"/"do mês" também é o mês atual.
+ */
+const REPORT_MONTH_NAMES = [
+  "janeiro",
+  "fevereiro",
+  "março",
+  "abril",
+  "maio",
+  "junho",
+  "julho",
+  "agosto",
+  "setembro",
+  "outubro",
+  "novembro",
+  "dezembro",
+];
+
+export function detectMonthlyReport(text: string): MonthQuery | null {
+  const n = normalizeText(text);
+  if (!n || n.length > 120) return null;
+  if (!(/\brelatorio\b/.test(n) || /\brecibo\b/.test(n) || /quanto foi o mes\b/.test(n))) return null;
+  const year = todayBrasilia().slice(0, 4);
+  for (let i = 0; i < REPORT_MONTH_NAMES.length; i++) {
+    if (new RegExp(`\\b${REPORT_MONTH_NAMES[i]}\\b`).test(n)) {
+      return { kind: "monthly_report", month: `${year}-${String(i + 1).padStart(2, "0")}` };
+    }
+  }
+  return { kind: "monthly_report", month: null };
 }
 
 /**
@@ -289,6 +327,12 @@ export function detectQuery(text: string): MonthQuery | null {
   const goalProgress = detectGoalProgress(text);
   if (goalProgress) return goalProgress;
 
+  // v1.23.0: relatório mensal também primeiro — "relatório de
+  // dezembro" não tem dígito, mas o detector é específico e não pode
+  // ser roubado por uma pergunta de gasto do mês.
+  const monthlyReport = detectMonthlyReport(text);
+  if (monthlyReport) return monthlyReport;
+
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
@@ -332,6 +376,8 @@ export interface MonthTotals {
   simulation?: SimulationResult;
   /** v1.22.0: progresso das metas (getGoalProgress). */
   goalProgress?: GoalProgressResult;
+  /** v1.23.0: relatório mensal em recibo (getMonthlyReport). */
+  monthlyReport?: MonthlyReport;
 }
 
 const MONTH_NAMES = [
@@ -458,6 +504,11 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
       }
       const list = cited ? [cited] : gp.goals;
       return list.map(goalProgressLine).join("\n");
+    }
+    case "monthly_report": {
+      const r = totals.monthlyReport;
+      if (!r) return "Não consegui montar o relatório agora. Pode tentar de novo em instantes?";
+      return formatMonthlyReport(r, todayIso);
     }
   }
 }
