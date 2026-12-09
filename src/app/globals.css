@@ -5,8 +5,8 @@
    no layout aplica o tema antes da primeira pintura (sem flash).
    :root carrega o escuro como base; o claro vive em
    html[data-theme="light"]. O escuro da v1.26.0 está intocado. */
-:root { color-scheme: dark; --bg:#0f1115; --card:#171b22; --text:#e8eaed; --muted:#9aa3af; --border:#2a2f3a; --green:#4ade80; --red:#f87171; --accent:#34d399; --on-accent:#052e22; --input:#1f2430; --danger:#dc2626; --track:#2a2f3a; --receipt:#1f2430; --ghost-bg:transparent; --placeholder:#a7b0bd; }
-html[data-theme="light"] { color-scheme: light; --bg:#faf9f7; --card:#ffffff; --text:#1c1e21; --muted:#6b7280; --border:#e7e2da; --green:#15803d; --red:#b91c1c; --accent:#059669; --on-accent:#ffffff; --input:#ffffff; --danger:#dc2626; --track:#e5e7eb; --receipt:#fffdf5; --ghost-bg:#ffffff; --placeholder:#6b7280; }
+:root { color-scheme: dark; --bg:#0f1115; --card:#171b22; --text:#e8eaed; --muted:#9aa3af; --border:#2a2f3a; --green:#4ade80; --red:#f87171; --accent:#34d399; --on-accent:#052e22; --input:#1f2430; --danger:#dc2626; --track:#2a2f3a; --receipt:#1f2430; --ghost-bg:transparent; --placeholder:#a7b0bd; --warn:#facc15; --orange:#fb923c; }
+html[data-theme="light"] { color-scheme: light; --bg:#faf9f7; --card:#ffffff; --text:#1c1e21; --muted:#6b7280; --border:#e7e2da; --green:#15803d; --red:#b91c1c; --accent:#059669; --on-accent:#ffffff; --input:#ffffff; --danger:#dc2626; --track:#e5e7eb; --receipt:#fffdf5; --ghost-bg:#ffffff; --placeholder:#6b7280; --warn:#ca8a04; --orange:#ea580c; }
 * { box-sizing: border-box; }
 body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
 /* v1.29.0 — sem rolagem horizontal da página: `clip` (e não `hidden`)
@@ -35,18 +35,21 @@ input, select { width: 100%; background: var(--input); color: var(--text); }
 input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1; }
 .bar { height:10px; background: var(--track); border-radius:999px; overflow:hidden; }
 .bar > div { height:100%; background: var(--green); }
+.bar.warn > div { background: var(--warn); }
+.bar.orange > div { background: var(--orange); }
 .bar.over > div { background: var(--red); }
 /* Recibo do relatório mensal (v1.23.0): estilo cupom — fundo escuro,
    fonte monoespaçada, bordas tracejadas. No claro vira papel quente. */
 .receipt { background: var(--receipt); border:1px dashed var(--border); border-radius:8px; padding:14px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size:.9rem; white-space:pre-wrap; margin:8px 0; color: var(--text); }
 .tabs { display:flex; gap:8px; flex-wrap:wrap; margin: 16px 0; }
-.tabs button { background: var(--ghost-bg); color:var(--text); border:1px solid var(--border); font-weight: 400; }
-.tabs button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.tabs button, .tabs a { background: var(--ghost-bg); color:var(--text); border:1px solid var(--border); font-weight: 400; }
+.tabs button.active, .tabs a.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 /* v1.28.0 — ícones de linha (lucide): alinhamento do svg com o texto.
    .tabs button e .btn-ic usam inline-flex com gap; .ic alinha o ícone
    inline dentro de frases (marcas de status). currentColor herda a cor
    do botão/texto — funciona nos dois temas sem ajuste por tema. */
-.tabs button { display: inline-flex; align-items: center; gap: 6px; }
+.tabs button, .tabs a { display: inline-flex; align-items: center; gap: 6px; }
+.tabs a { text-decoration: none; padding: 8px 10px; border-radius: 8px; }
 .btn-ic { display: inline-flex; align-items: center; gap: 6px; }
 .ic { vertical-align: -3px; }
 /* v1.29.0 — sidebar responsiva com menu sanduíche no mobile.
@@ -60,7 +63,7 @@ input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1;
 .brand { display: flex; align-items: center; gap: 8px; padding: 4px 8px 16px; font-size: 1.05rem; }
 .brand svg { color: var(--accent); flex: none; }
 .sidebar .tabs { flex-direction: column; align-items: stretch; margin: 0; flex: 1; overflow-y: auto; }
-.sidebar .tabs button { justify-content: flex-start; width: 100%; }
+.sidebar .tabs button, .sidebar .tabs a { justify-content: flex-start; width: 100%; }
 .sidebar-footer { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
 .sidebar-email { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar { display: none; }
