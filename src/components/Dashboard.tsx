@@ -169,6 +169,12 @@ export default function Dashboard({ email }: { email: string }) {
 
   useEffect(() => { void load(); }, [load]);
 
+  // Resumo: recarregar ao voltar para a aba — a projeção vem de
+  // GET /api/projection e ficava desatualizada quando o dado mudava
+  // fora do app (ex.: plano criado pelo bot), até recarregar a página
+  // (achado na validação da v1.17.1).
+  useEffect(() => { if (tab === "resumo") void load(); }, [tab, load]);
+
   // Auditoria: só as linhas do próprio usuário (RLS). O frontend lê
   // direto do Supabase, como já faz com lançamentos — o backend grava,
   // o frontend só mostra. Ações do frontend NÃO entram aqui: o log

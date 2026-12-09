@@ -28,5 +28,5 @@
     "start": "next start",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.17.1"
+  "version": "1.17.2"
 }
