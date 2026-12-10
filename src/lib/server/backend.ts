@@ -119,7 +119,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.30.0";
+export const BACKEND_VERSION = "1.31.0";
 
 export class HttpError extends Error {
   status: number;

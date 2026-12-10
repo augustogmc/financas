@@ -63,7 +63,7 @@ const { canWrite, bCategory, setBCategory, bLimit, setBLimit, setBudget, budgets
           <span><strong>{b.category}</strong> — {brl(spent)} de {brl(Number(b.monthly_limit))}</span>
           {canWrite && (
             <span className="row">
-              {legacy && target && deleteButton("budget_migrate", b.id, `Migrar para ${target}`, () => void migrateBudget(b))}
+              {legacy && target && deleteButton("budget_migrate", b.id, `Migrar para ${target}`, () => void migrateBudget(b), { tone: "primary" })}
               {deleteButton("budget", b.id, "Excluir orçamento", () => void deleteBudget(b.id), { icon: Trash2, iconLabel: `Excluir orçamento de ${b.category}` })}
             </span>
           )}

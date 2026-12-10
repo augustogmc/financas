@@ -123,6 +123,10 @@ export function FinanceProvider({ email, children }: { email: string; children: 
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [loading, setLoading] = useState(true);
+  // v1.31.0: true depois da primeira carga (mesmo com erro) — o Shell só
+  // mostra "Carregando…" antes disso; em recargas de fundo o conteúdo
+  // antigo fica na tela sem o texto no topo.
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [error, setError] = useState("");
   // Exportação CSV do mês (v1.24.0): baixa financas-YYYY-MM.csv.
   const [exportLoading, setExportLoading] = useState(false);
@@ -245,7 +249,7 @@ export function FinanceProvider({ email, children }: { email: string; children: 
     setSplitParts([]);
     await load();
   }
-  function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void, opts?: { icon?: LucideIcon; iconLabel?: string }) {
+  function deleteButton(kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void, opts?: { icon?: LucideIcon; iconLabel?: string; tone?: "danger" | "primary" }) {
     const armed = pendingDelete?.kind === kind && pendingDelete?.id === id;
     if (armed) {
       return (
@@ -263,7 +267,9 @@ export function FinanceProvider({ email, children }: { email: string; children: 
         </button>
       );
     }
-    return <button className="danger" onClick={() => setPendingDelete({ kind, id })}>{label}</button>;
+    // v1.31.0: tom primário para ações que NÃO são destrutivas (ex.: Migrar
+    // um orçamento) — vermelho é só para excluir.
+    return <button className={opts?.tone === "primary" ? undefined : "danger"} onClick={() => setPendingDelete({ kind, id })}>{label}</button>;
   }
 
   // Troca de senha (primeiro acesso: quem entra com a senha temporária troca aqui)
@@ -286,41 +292,54 @@ export function FinanceProvider({ email, children }: { email: string; children: 
   const load = useCallback(async () => {
     const mySeq = ++loadSeq.current;
     setLoading(true); setError("");
-    const { data: sess } = await supabase.auth.getSession();
-    const uid = sess.session?.user.id ?? "";
-    const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes, repRes] = await Promise.all([
-      supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
-      supabase.from("budgets").select("*").eq("month", month),
-      supabase.from("goals").select("*").order("created_at", { ascending: true }),
-      supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
-      apiFetch("/api/installments"),
-      supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
-      apiFetch("/api/projection"),
-      apiFetch("/api/recurrences"),
-      apiFetch("/api/onboarding/progress"),
-      apiFetch(`/api/monthly-report?month=${month}`),
-    ]);
-    if (mySeq !== loadSeq.current) return;
-    const err = e1 ?? e2 ?? e3 ?? e4;
-    if (err) setError(err.message);
-    else {
-      setTransactions((tx ?? []) as Transaction[]);
-      setBudgets((bd ?? []) as Budget[]);
-      setGoals((gl ?? []) as Goal[]);
-      setFixedBills((fb ?? []) as FixedBill[]);
-      setInstallmentPlans(Array.isArray(ipRes.json) ? (ipRes.json as InstallmentPlan[]) : []);
-      setRecurrences(Array.isArray(recRes.json) ? (recRes.json as RecurrenceData[]) : []);
-      const inc = (pf as { monthly_income: number | null } | null)?.monthly_income ?? null;
-      setMonthlyIncome(inc);
-      setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
-      const pj = projRes.json as Partial<ProjectionData>;
-      if (typeof pj.projected3 === "number") setProjection(pj as ProjectionData);
-      const pg = progRes.json as Partial<OnboardingProgressData>;
-      if (typeof pg.done === "number" && Array.isArray(pg.steps)) setProgress(pg as OnboardingProgressData);
-      const rep = repRes.json as Partial<MonthlyReport>;
-      if (typeof rep.month === "string" && typeof rep.balance === "number") setMonthlyReport(rep as MonthlyReport);
+    // v1.31.0: try/finally — se um fetch da carga falhar na rede, o await
+    // lança e o setLoading(false) nunca rodava: o "Carregando…" ficava
+    // preso no topo para sempre. Só a carga mais recente mexe no flag.
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const uid = sess.session?.user.id ?? "";
+      const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes, repRes] = await Promise.all([
+        supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
+        supabase.from("budgets").select("*").eq("month", month),
+        supabase.from("goals").select("*").order("created_at", { ascending: true }),
+        supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),
+        apiFetch("/api/installments"),
+        supabase.from("profiles").select("monthly_income").eq("id", uid).single(),
+        apiFetch("/api/projection"),
+        apiFetch("/api/recurrences"),
+        apiFetch("/api/onboarding/progress"),
+        apiFetch(`/api/monthly-report?month=${month}`),
+      ]);
+      if (mySeq !== loadSeq.current) return;
+      const err = e1 ?? e2 ?? e3 ?? e4;
+      if (err) setError(err.message);
+      else {
+        setTransactions((tx ?? []) as Transaction[]);
+        setBudgets((bd ?? []) as Budget[]);
+        setGoals((gl ?? []) as Goal[]);
+        setFixedBills((fb ?? []) as FixedBill[]);
+        setInstallmentPlans(Array.isArray(ipRes.json) ? (ipRes.json as InstallmentPlan[]) : []);
+        setRecurrences(Array.isArray(recRes.json) ? (recRes.json as RecurrenceData[]) : []);
+        const inc = (pf as { monthly_income: number | null } | null)?.monthly_income ?? null;
+        setMonthlyIncome(inc);
+        setIncomeInput(inc === null ? "" : String(inc).replace(".", ","));
+        const pj = projRes.json as Partial<ProjectionData>;
+        if (typeof pj.projected3 === "number") setProjection(pj as ProjectionData);
+        const pg = progRes.json as Partial<OnboardingProgressData>;
+        if (typeof pg.done === "number" && Array.isArray(pg.steps)) setProgress(pg as OnboardingProgressData);
+        const rep = repRes.json as Partial<MonthlyReport>;
+        if (typeof rep.month === "string" && typeof rep.balance === "number") setMonthlyReport(rep as MonthlyReport);
+      }
+    } catch (err) {
+      if (mySeq === loadSeq.current) {
+        setError(err instanceof Error ? err.message : "Não consegui carregar os dados.");
+      }
+    } finally {
+      if (mySeq === loadSeq.current) {
+        setLoading(false);
+        setLoadedOnce(true);
+      }
     }
-    setLoading(false);
   }, [month]);
 
   // v1.26.1 — ao trocar de mês, o recibo do mês anterior não pode
@@ -766,7 +785,7 @@ export function FinanceProvider({ email, children }: { email: string; children: 
   const value: FinanceContextValue = {
     email, month, setMonth, transactions, monthTx, budgets, goals, fixedBills,
     installmentPlans, recurrences, auditLogs, auditLoading, household, members,
-    currentUserId, monthlyIncome, projection, progress, monthlyReport, loading, error,
+    currentUserId, monthlyIncome, projection, progress, monthlyReport, loading, loadedOnce, error,
     canWrite, load, loadAudit, loadHousehold,
     totalReceitas, totalDespesas, totalEssenciais, totalNaoEssenciais, saldoMes,
     saldoAcumulado, byCategory, categoriesInUse,
@@ -806,7 +825,7 @@ export interface FinanceContextValue {
   household: Household | null; members: HouseholdMember[]; currentUserId: string;
   monthlyIncome: number | null; projection: ProjectionData | null;
   progress: OnboardingProgressData | null; monthlyReport: MonthlyReport | null;
-  loading: boolean; error: string; canWrite: boolean;
+  loading: boolean; loadedOnce: boolean; error: string; canWrite: boolean;
   load: () => Promise<void>; loadAudit: () => Promise<void>; loadHousehold: () => Promise<void>;
   totalReceitas: number; totalDespesas: number; totalEssenciais: number;
   totalNaoEssenciais: number; saldoMes: number; saldoAcumulado: number;
@@ -877,7 +896,7 @@ export interface FinanceContextValue {
   simCount: string; setSimCount: (v: string) => void;
   simResult: SimulationData | null; simMsg: string; simLoading: boolean;
   runSimulation: (e: React.FormEvent) => Promise<void>;
-  deleteButton: (kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void, opts?: { icon?: LucideIcon; iconLabel?: string }) => React.ReactNode;
+  deleteButton: (kind: PendingDelete["kind"], id: string, label: string, onDelete: () => void, opts?: { icon?: LucideIcon; iconLabel?: string; tone?: "danger" | "primary" }) => React.ReactNode;
 }
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);

@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { addMonths, monthKey, monthLabel } from "@/lib/format";
 import { TAB_META, useFinance, type Tab } from "@/components/finance";
+import ChatPanel from "@/components/ChatPanel";
 import { ArrowLeftRight, CalendarClock, CreditCard, LayoutDashboard, Menu, Moon, PiggyBank, ScrollText, Sun, Target, UserCog, Users, Wallet, type LucideIcon } from "lucide-react";
 
 // Ícones das abas (v1.28.0, lucide) — a ordem e os destinos vivem em
@@ -25,7 +26,7 @@ const TAB_ICONS: Record<Tab, LucideIcon> = {
 // drawer + topbar no mobile (com o fix da v1.29.1 — drawer fechado com
 // visibility:hidden), seletor de mês no topo do conteúdo, tema e Sair.
 export default function Shell({ children }: { children: React.ReactNode }) {
-  const { email, month, setMonth, error, loading, household, canWrite } = useFinance();
+  const { email, month, setMonth, error, loading, loadedOnce, household, canWrite } = useFinance();
   const pathname = usePathname();
   const router = useRouter();
   // Tema claro/escuro (v1.27.0): padrão escuro; o script do layout já
@@ -94,12 +95,18 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         </div>
 
         {error && <p className="neg">{error}</p>}
-        {loading && <p>Carregando…</p>}
+        {/* v1.31.0: "Carregando…" só antes da PRIMEIRA carga. Antes, toda
+            navegação disparava load() e o texto reaparecia no topo do
+            conteúdo já carregado (a carga mais lenta — relatório mensal —
+            leva segundos). Em recargas de fundo, o conteúdo antigo fica. */}
+        {loading && !loadedOnce && <p>Carregando…</p>}
         {household && !canWrite && (
           <p className="card">Você só pode consultar esta casa — adicionar, editar ou excluir está liberado só para quem o dono autorizou.</p>
         )}
         {children}
       </main>
+      {/* Chat no site (v1.31.0): botão flutuante em todas as páginas. */}
+      <ChatPanel />
     </div>
   );
 }

@@ -90,3 +90,23 @@ input::placeholder, select::placeholder { color: var(--placeholder); opacity: 1;
 table { width:100%; border-collapse: collapse; }
 td, th { padding:8px 4px; border-bottom:1px solid var(--border); text-align:left; font-size:.95rem; }
 @media (max-width: 600px) { .stat b { font-size: 1.15rem; } }
+
+/* Chat no site (v1.31.0): botão flutuante em todas as páginas + painel.
+   O botão fica acima do conteúdo e do drawer (z 45); o painel aberto fica
+   acima de tudo (z 60). No mobile o painel ocupa quase a tela toda. */
+.chat-fab { position: fixed; right: 16px; bottom: 16px; z-index: 45; width: 52px; height: 52px; border-radius: 50%; display: flex; align-items: center; justify-content: center; padding: 0; box-shadow: 0 4px 16px rgba(0, 0, 0, .35); }
+.chat-panel { position: fixed; right: 16px; bottom: 80px; z-index: 60; width: min(400px, calc(100vw - 32px)); height: min(560px, calc(100dvh - 110px)); background: var(--card); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 8px 32px rgba(0, 0, 0, .4); }
+.chat-header { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.chat-msg { max-width: 88%; padding: 8px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: .95rem; }
+.chat-msg-user { align-self: flex-end; background: var(--accent); color: var(--on-accent); }
+.chat-msg-bot { align-self: flex-start; background: var(--input); color: var(--text); border: 1px solid var(--border); }
+.chat-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.chat-actions button { padding: 6px 10px; font-size: .9rem; }
+.chat-input-row { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--border); }
+.chat-input-row input { flex: 1; min-width: 0; }
+.chat-input-row button { padding: 8px 12px; line-height: 0; }
+@media (max-width: 600px) {
+  .chat-fab { right: 12px; bottom: 12px; }
+  .chat-panel { right: 8px; left: 8px; width: auto; bottom: 72px; height: calc(100dvh - 92px); }
+}

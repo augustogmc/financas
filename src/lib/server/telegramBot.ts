@@ -294,6 +294,17 @@ export interface TelegramCallbackQuery {
   message?: { message_id: number; chat: { id: number } };
 }
 
+// --- Destino das mensagens (v1.31.0: chat no site) ------------------------
+// O núcleo sempre falou só com o Telegram (sendMessage -> Bot API). O chat
+// no site usa o MESMO núcleo, mas as respostas voltam como JSON em vez de
+// irem para a Bot API: quando cfg.sink está presente, sendMessage,
+// sendDocument e as edições despacham para ele; answerCallbackQuery e o
+// "digitando" viram no-op. Nada muda no caminho do Telegram (sink ausente).
+export interface BotSink {
+  sendText(text: string, buttons?: InlineButton[][]): Promise<void>;
+  sendDocument?(filename: string, content: string, caption: string, mime?: string): Promise<void>;
+}
+
 // --- Configuração (leitura preguiçosa; nada é exigido na importação) ------
 interface BotConfig {
   botToken: string;
@@ -302,6 +313,12 @@ interface BotConfig {
   geminiModel: string;
   aiMonthlyCapUsd: number;
   aiDailyLimit: number;
+  /** Destino das respostas (só o chat no site define; Telegram não usa). */
+  sink?: BotSink;
+  /** Origem registrada em ai_usage: "telegram-bot" ou "web-chat". O
+   * limite diário e o teto mensal são COMPARTILHADOS entre os dois canais
+   * (countAiUsageToday/monthAiUsageTotals não filtram por origem). */
+  usageSource?: string;
 }
 
 function config(): BotConfig {
@@ -350,6 +367,11 @@ async function sendMessage(
   text: string,
   inlineKeyboard?: { text: string; callback_data: string }[][]
 ): Promise<void> {
+  // v1.31.0: chat no site — a resposta vai para o coletor em vez da Bot API.
+  if (cfg.sink) {
+    await cfg.sink.sendText(text, inlineKeyboard);
+    return;
+  }
   await telegramApi(cfg, "sendMessage", {
     chat_id: chatId,
     text,
@@ -360,6 +382,7 @@ async function sendMessage(
 }
 
 async function sendChatAction(cfg: BotConfig, chatId: number, action: string): Promise<void> {
+  if (cfg.sink) return; // sem "digitando" no chat no site.
   await telegramApi(cfg, "sendChatAction", { chat_id: chatId, action }).catch(() => undefined);
 }
 
@@ -374,6 +397,12 @@ async function sendDocument(
   caption: string,
   contentType = "text/csv"
 ): Promise<void> {
+  // v1.31.0: chat no site — o arquivo volta no JSON para o painel oferecer o download.
+  if (cfg.sink?.sendDocument) {
+    await cfg.sink.sendDocument(filename, content, caption, contentType);
+    return;
+  }
+  if (cfg.sink) throw new Error("O destino não aceita documentos.");
   const form = new FormData();
   form.append("chat_id", String(chatId));
   form.append("caption", caption);
@@ -389,6 +418,7 @@ async function sendDocument(
 }
 
 async function answerCallbackQuery(cfg: BotConfig, id: string): Promise<void> {
+  if (cfg.sink) return; // sem confirmação de botão no chat no site.
   await telegramApi(cfg, "answerCallbackQuery", { callback_query_id: id }).catch(() => undefined);
 }
 
@@ -554,7 +584,7 @@ async function logAiUsageFor(cfg: BotConfig, jwt: string, model: string, tokensI
   const result = await runAudited(
     "ai_usage_log",
     authHeader(jwt),
-    { source: "telegram-bot", model, tokens_in: tokensIn, tokens_out: tokensOut, cost_usd },
+    { source: cfg.usageSource ?? "telegram-bot", model, tokens_in: tokensIn, tokens_out: tokensOut, cost_usd },
     {},
     logAiUsage
   );
@@ -994,6 +1024,11 @@ async function editImportSummary(
   transactions: ParsedExpense[],
   discarded: number
 ): Promise<boolean> {
+  // v1.31.0: no chat no site não há mensagem para editar — manda uma nova.
+  if (cfg.sink) {
+    await sendMessage(cfg, chatId, importSummaryText(transactions, discarded), importSummaryKeyboard(transactions));
+    return true;
+  }
   try {
     await telegramApi(cfg, "editMessageText", {
       chat_id: chatId,
@@ -1415,6 +1450,11 @@ async function editOrSendPicker(
   text: string,
   keyboard: InlineButton[][]
 ): Promise<void> {
+  // v1.31.0: no chat no site não há mensagem para editar — manda uma nova.
+  if (cfg.sink) {
+    await sendMessage(cfg, chatId, text, keyboard);
+    return;
+  }
   if (messageId !== undefined) {
     try {
       await telegramApi(cfg, "editMessageText", {
@@ -1944,6 +1984,124 @@ async function handleLinkCommand(cfg: BotConfig, chatId: number, code: string): 
  * mensagens ao usuário quando possível; erros de rede do Telegram são
  * apenas logados (não há como responder).
  */
+// --- Pipeline de TEXTO (v1.31.0) -------------------------------------------
+// O mesmo fluxo do Telegram, sem foto/voz/documento: comandos, onboarding
+// ativo, correção de gasto salvo, papo, consulta do mês, dividir, excluir
+// conta, extrato colado e gasto único. O webhook chama via
+// handleTelegramUpdate (que já tratou foto/voz/documento antes) e o chat
+// no site chama direto — as respostas saem pelo sink quando presente.
+async function handleTextInput(
+  cfg: BotConfig,
+  auth: Authed,
+  jwt: string,
+  chatId: number,
+  text: string
+): Promise<void> {
+  const command = text.startsWith("/") ? text.split(" ")[0].split("@")[0] : "";
+
+  if (command === "/vincular") {
+    // No Telegram, /vincular é tratado antes e nunca chega aqui. No site
+    // o usuário já está autenticado — não há nada para vincular.
+    if (cfg.sink) {
+      await sendMessage(cfg, chatId, "Você já está conectado por aqui — o chat usa a sua conta do app, não precisa vincular o Telegram.");
+    }
+    return;
+  }
+  if (command === "/start") {
+    await sendMessage(
+      cfg,
+      chatId,
+      cfg.sink
+        ? "Olá! Envie um gasto por texto — por exemplo: “gastei 45 no mercado”. Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nComandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence. /progresso — seu checklist de configuração."
+        : "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
+            "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
+            "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence. /progresso — seu checklist de configuração."
+    );
+    return;
+  }
+  if (command === "/ajuda") {
+    await sendMessage(
+      cfg,
+      chatId,
+      cfg.sink
+        ? "Envie um gasto por texto. Exemplos:\n• “gastei 45 no mercado”\n• extrato colado como texto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence. /progresso mostra seu checklist de configuração.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+        : "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence. /progresso mostra seu checklist de configuração.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
+    );
+    return;
+  }
+  if (command === "/uso") {
+    await handleUsageCommand(cfg, auth, chatId);
+    return;
+  }
+  if (command === "/configurar") {
+    await handleConfigureCommand(cfg, auth, chatId);
+    return;
+  }
+  if (command === "/cancelar") {
+    await handleCancelCommand(cfg, auth, chatId);
+    return;
+  }
+  if (command === "/contas") {
+    await handleFixedBillsCommand(cfg, auth, chatId);
+    return;
+  }
+  if (command === "/progresso") {
+    await handleProgressCommand(cfg, auth, chatId);
+    return;
+  }
+  // Comando desconhecido: no Telegram, ignora em silêncio; no site, cai
+  // no fluxo de texto e responde "Não entendi" (mais útil que silêncio).
+  if (command && !cfg.sink) return;
+
+  // Onboarding ativo (qualquer passo exceto o convite inicial): o texto
+  // responde à pergunta atual.
+  const obState = await loadOnboarding(auth, chatId);
+  if (obState && obState.step !== "welcome") {
+    const { state: next, effect } = applyOnboardingText(obState, text);
+    if (effect.kind === "send_step") await sendOnboardingStep(cfg, auth, chatId, next);
+    else await sendMessage(cfg, chatId, effect.text);
+    return;
+  }
+
+  // Correção de um gasto salvo (v1.8.0): o texto responde ao campo em correção.
+  const fixState = await getExpenseState(auth.db, auth.userId, chatId);
+  if (fixState?.kind === "fixing") {
+    await handleFixValue(cfg, auth, jwt, chatId, fixState, text);
+    return;
+  }
+
+  // Papo (v1.7): saudação/agradecimento responde sem gastar IA.
+  const smallTalk = detectSmallTalk(text);
+  if (smallTalk) {
+    await sendMessage(cfg, chatId, smallTalkText(smallTalk));
+    return;
+  }
+  // Pergunta de consulta (v1.7): dados reais do mês, sem IA.
+  // Viewer pode consultar — só a escrita exige can_add.
+  const query = detectQuery(text);
+  if (query) {
+    await handleMonthQuery(cfg, auth, chatId, query);
+    return;
+  }
+  // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
+  if (detectSplitRequest(text)) {
+    await sendMessage(cfg, chatId, splitRequestText());
+    return;
+  }
+  // Excluir conta (v1.25.0): só no app, na aba Conta — nunca pelo chat.
+  if (detectDeleteAccountRequest(text)) {
+    await sendMessage(cfg, chatId, deleteAccountRequestText());
+    return;
+  }
+  // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor
+  // vão para a importação; o resto é gasto único.
+  if (classifyTextMessage(text) === "statement") {
+    await handlePastedStatementInput(cfg, auth, jwt, chatId, text);
+  } else {
+    await handleExpenseInput(cfg, auth, jwt, chatId, { text });
+  }
+}
+
 export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
   const cfg = config();
 
@@ -1992,46 +2150,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     }
     const { jwt, auth } = linked;
 
-    if (command === "/start") {
-      await sendMessage(
-        cfg,
-        chatId,
-        "Olá! Envie um gasto por texto, foto da nota ou áudio — por exemplo: “gastei 45 no mercado”. Também aceito o extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto.\n" +
-          "Eu salvo na hora e você pode corrigir ou desfazer depois. Também respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\n" +
-          "Comandos: /uso — seu uso de IA no mês. /configurar — configurar renda, custos fixos e meta. /contas — suas contas fixas e o que vence. /progresso — seu checklist de configuração."
-      );
+    // Comandos (v1.31.0): mesmo pipeline de handleTextInput — comandos são
+    // roteados antes do onboarding e da correção (ex.: /cancelar sai dos
+    // dois), como antes. Sem mídia, o resto do texto segue abaixo.
+    if (command) {
+      await handleTextInput(cfg, auth, jwt, chatId, text);
       return;
     }
-    if (command === "/ajuda") {
-      await sendMessage(
-        cfg,
-        chatId,
-        "Envie texto, foto ou voz com o gasto. Exemplos:\n• “gastei 45 no mercado”\n• foto do cupom fiscal (leio a foto aqui mesmo, sem mandar para a IA)\n• áudio: “recebi 200 de freelance” (transcrevo e descarto o áudio)\n• extrato em PDF, CSV, OFX ou TXT — ou colado como texto, ou por foto — mostro a lista e só importo depois que você confirmar\n\nTambém respondo perguntas, como “quanto gastei esse mês?” ou “qual meu saldo?”.\n\nSalvo o gasto na hora — dá para corrigir ou desfazer em até 30 minutos. /uso mostra seu custo de IA no mês. /contas mostra suas contas fixas e o que vence. /progresso mostra seu checklist de configuração.\n\n/configurar começa (ou refaz) a configuração da conta — renda, custos fixos e meta. /cancelar sai da configuração."
-      );
-      return;
-    }
-
-    if (command === "/uso") {
-      await handleUsageCommand(cfg, auth, chatId);
-      return;
-    }
-    if (command === "/configurar") {
-      await handleConfigureCommand(cfg, auth, chatId);
-      return;
-    }
-    if (command === "/cancelar") {
-      await handleCancelCommand(cfg, auth, chatId);
-      return;
-    }
-    if (command === "/contas") {
-      await handleFixedBillsCommand(cfg, auth, chatId);
-      return;
-    }
-    if (command === "/progresso") {
-      await handleProgressCommand(cfg, auth, chatId);
-      return;
-    }
-    if (command) return; // outro comando: ignora em silêncio.
 
     // Onboarding ativo (qualquer passo exceto o convite inicial): o
     // texto responde à pergunta atual e foto/voz/documento não são
@@ -2084,39 +2209,104 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       const audio = await downloadTelegramFile(cfg, msg.voice.file_id);
       await handleExpenseInput(cfg, auth, jwt, chatId, { audio });
     } else if (msg.text) {
-      // Papo (v1.7): saudação/agradecimento responde sem gastar IA.
-      const smallTalk = detectSmallTalk(msg.text);
-      if (smallTalk) {
-        await sendMessage(cfg, chatId, smallTalkText(smallTalk));
-        return;
-      }
-      // Pergunta de consulta (v1.7): dados reais do mês, sem IA.
-      // Viewer pode consultar — só a escrita exige can_add.
-      const query = detectQuery(msg.text);
-      if (query) {
-        await handleMonthQuery(cfg, auth, chatId, query);
-        return;
-      }
-      // Dividir lançamento (v1.21.0): só no app, na aba Lançamentos.
-      if (detectSplitRequest(msg.text)) {
-        await sendMessage(cfg, chatId, splitRequestText());
-        return;
-      }
-      // Excluir conta (v1.25.0): só no app, na aba Conta — nunca pelo chat.
-      if (detectDeleteAccountRequest(msg.text)) {
-        await sendMessage(cfg, chatId, deleteAccountRequestText());
-        return;
-      }
-      // Extrato colado como texto (v1.6.1): 3+ linhas com data + valor
-      // vão para a importação; o resto é gasto único.
-      if (classifyTextMessage(msg.text) === "statement") {
-        await handlePastedStatementInput(cfg, auth, jwt, chatId, msg.text);
-      } else {
-        await handleExpenseInput(cfg, auth, jwt, chatId, { text: msg.text });
-      }
+      // Texto: mesmo pipeline do chat no site (v1.31.0).
+      await handleTextInput(cfg, auth, jwt, chatId, msg.text);
     }
   } catch (err) {
     console.error("Erro ao processar update:", err instanceof Error ? err.message : err);
     await sendMessage(cfg, chatId, "Ops, algo deu errado por aqui. Pode tentar de novo?").catch(() => undefined);
   }
+}
+
+// --- Chat no site (v1.31.0) -------------------------------------------------
+// Mesmo assistente do Telegram, sem Telegram: a rota /api/chat/message
+// autentica com o JWT do app e chama estas funções. As respostas voltam
+// como JSON ({ text, buttons?, document? }) em vez de irem para a Bot API.
+//
+// Estado persistido (telegram_pending, telegram_onboarding, telegram_imports)
+// é o mesmo do bot — a chave é o chat sintético abaixo, estável por usuário
+// e NEGATIVO: nunca colide com um chat de usuário do Telegram (positivo) e
+// separa o estado do site do estado do Telegram do mesmo usuário.
+export interface WebChatMessage {
+  text: string;
+  buttons?: InlineButton[][];
+  document?: { filename: string; content: string; mime: string };
+}
+
+export function webChatId(userId: string): number {
+  let h = 0;
+  for (let i = 0; i < userId.length; i++) h = (Math.imul(h, 31) + userId.charCodeAt(i)) | 0;
+  return -Math.abs(h) - 1;
+}
+
+// Remove emoji do rótulo dos botões (a web não usa emoji desde a v1.28.0 —
+// só o cromo da UI; o texto do assistente continua como no Telegram).
+function cleanButtonLabel(text: string): string {
+  return text
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u21A9\u21AA]/gu, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function collectSink(): { sink: BotSink; messages: WebChatMessage[] } {
+  const messages: WebChatMessage[] = [];
+  const sink: BotSink = {
+    async sendText(text, buttons) {
+      const clean = buttons?.map((row) =>
+        row.map((b) => ({ text: cleanButtonLabel(b.text), callback_data: b.callback_data }))
+      );
+      messages.push({ text, buttons: clean });
+    },
+    async sendDocument(filename, content, caption, mime) {
+      messages.push({ text: caption, document: { filename, content, mime: mime ?? "text/csv" } });
+    },
+  };
+  return { sink, messages };
+}
+
+async function runWebChat(
+  auth: Authed,
+  jwt: string,
+  run: (cfg: BotConfig, chatId: number) => Promise<void>
+): Promise<WebChatMessage[]> {
+  const { sink, messages } = collectSink();
+  const cfg: BotConfig = { ...config(), sink, usageSource: "web-chat" };
+  const chatId = webChatId(auth.userId);
+  try {
+    await run(cfg, chatId);
+  } catch (err) {
+    console.error("Erro no chat no site:", err instanceof Error ? err.message : err);
+    messages.push({ text: "Ops, algo deu errado por aqui. Pode tentar de novo?" });
+  }
+  return messages;
+}
+
+/** Uma mensagem de texto do usuário no chat no site. */
+export async function handleWebChatMessage(
+  auth: Authed,
+  jwt: string,
+  text: string
+): Promise<WebChatMessage[]> {
+  return runWebChat(auth, jwt, (cfg, chatId) => handleTextInput(cfg, auth, jwt, chatId, text));
+}
+
+/** Um toque num botão de ação do painel (Corrigir/Desfazer etc.). O
+ * `data` é o mesmo callback_data do Telegram; o fluxo é o mesmo. */
+export async function handleWebChatAction(
+  auth: Authed,
+  jwt: string,
+  data: string
+): Promise<WebChatMessage[]> {
+  return runWebChat(auth, jwt, async (cfg, chatId) => {
+    const query: TelegramCallbackQuery = {
+      id: `web-${Date.now()}`,
+      data,
+      message: { message_id: 0, chat: { id: chatId } },
+    };
+    if (data.startsWith("ob:")) {
+      await handleOnboardingCallback(cfg, auth, jwt, chatId, query);
+    } else {
+      await handleCallback(cfg, auth, jwt, query);
+    }
+  });
 }
