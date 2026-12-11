@@ -1,9 +1,112 @@
 "use client";
+import { useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { useFinance } from "@/components/finance";
-import { Download, KeyRound, Save } from "lucide-react";
+import { supabase } from "@/lib/supabase";
+import { Download, KeyRound, Landmark, Save } from "lucide-react";
+
+/** Widget Pluggy Connect (v1.32.0): só no cliente — o SDK usa window. */
+const PluggyConnect = dynamic(
+  () => import("react-pluggy-connect").then((m) => m.PluggyConnect),
+  { ssr: false }
+);
+
+type PluggyItemRow = {
+  id: string;
+  item_id: string;
+  institution_name: string | null;
+  status: string;
+  consent_expires_at: string | null;
+  created_at: string;
+};
+
+/** Chama a API do back-end com o JWT da sessão (mesmo padrão do ChatPanel). */
+async function pluggyFetch(
+  path: string,
+  method: "GET" | "POST" | "DELETE",
+  body?: Record<string, unknown>
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const { data: session } = await supabase.auth.getSession();
+  const token = session.session?.access_token;
+  const res = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, json };
+}
 
 export default function ContaPage() {
 const { email, household, members, canWrite, newPassword, setNewPassword, confirmPassword, setConfirmPassword, passMsg, changePassword, incomeInput, setIncomeInput, incomeMsg, saveIncome, linkPassword, setLinkPassword, generateLinkCode, linkLoading, linkMsg, linkCode, linkExpires, exportAccount, accountExportLoading, accountExportMsg, deleteAccount, deleteLoading, deleteConfirm, setDeleteConfirm, deleteMsg, setDeleteMsg } = useFinance();
+
+  // Conectar banco via Pluggy (v1.32.0): o connect token vem do servidor
+  // e o widget abre aqui; o itemId é guardado no onSuccess, porque o
+  // GET /v2/items não existe para contas do Meu Pluggy.
+  const [pluggyItems, setPluggyItems] = useState<PluggyItemRow[]>([]);
+  const [pluggyMsg, setPluggyMsg] = useState("");
+  const [pluggyLoading, setPluggyLoading] = useState(false);
+  const [connectToken, setConnectToken] = useState<string | null>(null);
+  const [widgetOpen, setWidgetOpen] = useState(false);
+
+  const loadPluggyItems = useCallback(async () => {
+    const { status, json } = await pluggyFetch("/api/pluggy/items", "GET");
+    if (status === 200 && Array.isArray(json.items)) {
+      setPluggyItems(json.items as PluggyItemRow[]);
+    }
+  }, []);
+  useEffect(() => { void loadPluggyItems(); }, [loadPluggyItems]);
+
+  async function openPluggyWidget() {
+    setPluggyMsg("");
+    setPluggyLoading(true);
+    try {
+      const { status, json } = await pluggyFetch("/api/pluggy/connect-token", "POST", {});
+      if (status !== 200 || typeof json.accessToken !== "string") {
+        setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui abrir a conexão com o banco agora.");
+        return;
+      }
+      setConnectToken(json.accessToken);
+      setWidgetOpen(true);
+    } finally {
+      setPluggyLoading(false);
+    }
+  }
+
+  async function onPluggySuccess(data: { item: { id: string; connector?: { name?: string } } }) {
+    setWidgetOpen(false);
+    setConnectToken(null);
+    const name = data.item.connector?.name;
+    const { status, json } = await pluggyFetch("/api/pluggy/items", "POST", { itemId: data.item.id, institutionName: name });
+    if (status === 200) {
+      setPluggyMsg(`Banco conectado${name ? `: ${name}` : ""}.`);
+      await loadPluggyItems();
+    } else {
+      setPluggyMsg(typeof json.error === "string" ? json.error : "O banco conectou, mas não consegui guardar a conexão. Tente de novo.");
+    }
+  }
+
+  function onPluggyError() {
+    setWidgetOpen(false);
+    setConnectToken(null);
+    setPluggyMsg("Não consegui concluir a conexão com o banco. Tente de novo.");
+  }
+
+  function onPluggyClose() {
+    setWidgetOpen(false);
+    setConnectToken(null);
+  }
+
+  async function disconnectPluggyItem(itemId: string) {
+    setPluggyMsg("");
+    const { status, json } = await pluggyFetch("/api/pluggy/items", "DELETE", { itemId });
+    if (status === 200) {
+      setPluggyMsg("Conexão removida do app. A autorização continua na Pluggy — para revogar, faça no Meu Pluggy ou no app do banco.");
+      await loadPluggyItems();
+    } else {
+      setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui remover a conexão agora.");
+    }
+  }
   return (
 <>
 <div className="card">
@@ -79,6 +182,48 @@ const { email, household, members, canWrite, newPassword, setNewPassword, confir
       </p>
       <p className="muted">O Telegram abre o bot com <code>/vincular {linkCode}</code> já digitado — é só tocar em enviar.</p>
     </>
+  )}
+</div>
+
+<div className="card">
+  <h2>Conectar banco (Pluggy)</h2>
+  <p className="muted">
+    Conecte seus bancos pelo Meu Pluggy — só leitura, nada de Pix nem
+    pagamento. A autorização dura 1 ano. No widget, escolha{" "}
+    <strong>MeuPluggy</strong> — não o banco direto, nem o Sandbox.
+    Cada banco que você já conectou no Meu Pluggy vira uma conexão aqui.
+  </p>
+  <div style={{ marginTop: 12 }}>
+    <button className="btn-ic" onClick={() => void openPluggyWidget()} disabled={pluggyLoading}>
+      <Landmark size={16} /> {pluggyLoading ? "Abrindo…" : "Conectar banco"}
+    </button>
+  </div>
+  {pluggyMsg && <p>{pluggyMsg}</p>}
+  {pluggyItems.length > 0 && (
+    <div style={{ marginTop: 12 }}>
+      <p><strong>Bancos conectados</strong></p>
+      {pluggyItems.map((item) => (
+        <p key={item.id}>
+          {item.institution_name ?? "Banco"} — {item.status === "active" ? "ativo" : item.status}
+          {item.consent_expires_at ? ` · autorização até ${new Date(item.consent_expires_at).toLocaleDateString("pt-BR")}` : ""}
+          {" "}
+          <button className="ghost" onClick={() => void disconnectPluggyItem(item.item_id)}>Desconectar</button>
+        </p>
+      ))}
+      <p className="muted">
+        Desconectar remove a conexão só daqui: a autorização continua na
+        Pluggy — para revogar, faça no Meu Pluggy ou no app do banco.
+      </p>
+    </div>
+  )}
+  {widgetOpen && connectToken && (
+    <PluggyConnect
+      connectToken={connectToken}
+      language="pt-BR"
+      onSuccess={(data) => void onPluggySuccess(data)}
+      onError={() => onPluggyError()}
+      onClose={() => onPluggyClose()}
+    />
   )}
 </div>
 

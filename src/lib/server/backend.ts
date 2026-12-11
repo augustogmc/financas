@@ -69,6 +69,7 @@
  *   registradas — o teto mensal do back-end é o que vale nos dois modos.
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { PluggyClient } from "pluggy-sdk";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { collectKnownIdentifiers } from "../../../telegram-bot/src/anonymize.js";
@@ -119,7 +120,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.31.0";
+export const BACKEND_VERSION = "1.32.0";
 
 export class HttpError extends Error {
   status: number;
@@ -452,6 +453,7 @@ function toolEntity(tool: string): string {
   if (tool.includes("ai_usage")) return "ai_usage";
   if (tool.includes("household")) return "household";
   if (tool.includes("telegram_link")) return "telegram_link";
+  if (tool.includes("pluggy")) return "pluggy_item";
   if (tool.includes("onboarding")) return "onboarding";
   if (tool.includes("account")) return "account";
   if (tool.includes("income") || tool.includes("profile")) return "profile";
@@ -2301,3 +2303,140 @@ export async function releaseTelegramRefreshLock(chatId: number, lockId: string)
   if (error) throw error;
   return data === true || (Array.isArray(data) && data[0] === true);
 }
+
+// --- Pluggy (v1.32.0: conexão de banco via Meu Pluggy, só leitura) ---------
+//
+// As credenciais (PLUGGY_CLIENT_ID / PLUGGY_CLIENT_SECRET) vivem SÓ no
+// servidor (variáveis da Vercel) e nunca vão ao cliente, ao log ou à
+// auditoria. O clientUserId do connect token é o id do usuário
+// autenticado — nunca aceito do corpo da requisição.
+// O connect token vale 30 minutos; o SDK renova a API key (2h) sozinho.
+
+/** Lê as credenciais da Pluggy; falha fechada com erro claro sem elas. */
+function pluggyCredentials(): { clientId: string; clientSecret: string } {
+  const clientId = process.env.PLUGGY_CLIENT_ID ?? "";
+  const clientSecret = process.env.PLUGGY_CLIENT_SECRET ?? "";
+  if (!clientId || !clientSecret) {
+    throw httpError(
+      503,
+      "Integração com a Pluggy não configurada no servidor (faltam PLUGGY_CLIENT_ID / PLUGGY_CLIENT_SECRET)."
+    );
+  }
+  return { clientId, clientSecret };
+}
+
+function pluggyClient(clientId: string, clientSecret: string): PluggyClient {
+  return new PluggyClient({ clientId, clientSecret });
+}
+
+/**
+ * POST /api/pluggy/connect-token — gera um connect token para o widget.
+ * O token é criado para o usuário autenticado (clientUserId = auth.userId).
+ * A checagem das credenciais acontece no handler (antes de qualquer
+ * chamada ao SDK), então o servidor falha fechado sem elas mesmo com o
+ * cliente mockado. A fábrica do cliente é injetável para teste.
+ */
+export function makeCreatePluggyConnectToken(
+  createClient: (clientId: string, clientSecret: string) => PluggyClient = pluggyClient
+): Handler {
+  return async (auth) => {
+    const { clientId, clientSecret } = pluggyCredentials();
+    const pluggy = createClient(clientId, clientSecret);
+    const { accessToken } = await pluggy.createConnectToken(undefined, {
+      clientUserId: auth.userId,
+    });
+    return { entityType: "pluggy_item", entityId: null, result: { accessToken } };
+  };
+}
+export const createPluggyConnectToken = makeCreatePluggyConnectToken();
+
+export const savePluggyItemSchema = z.object({
+  itemId: z.string().min(1),
+  institutionName: z.string().min(1).max(200).optional(),
+});
+
+/**
+ * POST /api/pluggy/items — persiste o itemId no onSuccess do widget.
+ * O GET /v2/items não existe para contas do Meu Pluggy, então guardar o
+ * itemId aqui é obrigatório — sem ele a conexão se perde. Upsert por
+ * (user_id, item_id): reconectar atualiza em vez de duplicar.
+ * Após gravar, busca o item na Pluggy para preencher o nome da
+ * instituição e o vencimento da autorização (consent_expires_at);
+ * se essa leitura falhar, grava sem eles e NÃO quebra a conexão.
+ * Só inclui no upsert os campos que tem valor — para não apagar um nome
+ * ou vencimento já conhecido quando a leitura da Pluggy falha.
+ */
+export function makeSavePluggyItem(
+  createClient: (clientId: string, clientSecret: string) => PluggyClient = pluggyClient
+): Handler {
+  return async (auth, body) => {
+    const { itemId, institutionName } = savePluggyItemSchema.parse(body ?? {});
+    const { db, household, userId } = auth;
+    const { clientId, clientSecret } = pluggyCredentials();
+    let name: string | null = institutionName ?? null;
+    let consentExpiresAt: string | null = null;
+    try {
+      const item = await createClient(clientId, clientSecret).fetchItem(itemId);
+      name = item.connector?.name ?? name;
+      consentExpiresAt = item.consentExpiresAt
+        ? new Date(item.consentExpiresAt).toISOString()
+        : null;
+    } catch (err) {
+      console.warn(
+        "[pluggy] não consegui ler o item na Pluggy (salvo sem nome/vencimento):",
+        err instanceof Error ? err.message : err
+      );
+    }
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      household_id: household.id,
+      item_id: itemId,
+      status: "active",
+    };
+    if (name) row.institution_name = name;
+    if (consentExpiresAt) row.consent_expires_at = consentExpiresAt;
+    const { data, error } = await db
+      .from("pluggy_items")
+      .upsert(row, { onConflict: "user_id,item_id" })
+      .select("id")
+      .single();
+    if (error) throw httpError(400, "Não consegui salvar a conexão com o banco.");
+    return {
+      entityType: "pluggy_item",
+      entityId: (data as { id?: string } | null)?.id ?? null,
+      result: { ok: true, itemId, institutionName: name, consentExpiresAt },
+    };
+  };
+}
+export const savePluggyItem = makeSavePluggyItem();
+
+/** GET /api/pluggy/items — lista os itens conectados do usuário. */
+export const listPluggyItems: Handler = async (auth) => {
+  const { data, error } = await auth.db
+    .from("pluggy_items")
+    .select("id,item_id,institution_name,status,consent_expires_at,created_at")
+    .eq("user_id", auth.userId)
+    .order("created_at", { ascending: false });
+  if (error) throw httpError(400, "Não consegui listar as conexões com o banco.");
+  return { entityType: "pluggy_item", entityId: null, result: { items: data ?? [] } };
+};
+
+export const deletePluggyItemSchema = z.object({
+  itemId: z.string().min(1),
+});
+
+/**
+ * DELETE /api/pluggy/items — remove o itemId da nossa tabela. Isso NÃO
+ * revoga a autorização na Pluggy: a revogação é no Meu Pluggy / app do
+ * banco (o texto do botão no app avisa).
+ */
+export const deletePluggyItem: Handler = async (auth, body) => {
+  const { itemId } = deletePluggyItemSchema.parse(body ?? {});
+  const { error } = await auth.db
+    .from("pluggy_items")
+    .delete()
+    .eq("user_id", auth.userId)
+    .eq("item_id", itemId);
+  if (error) throw httpError(400, "Não consegui remover a conexão com o banco.");
+  return { entityType: "pluggy_item", entityId: null, result: { ok: true, itemId } };
+};
