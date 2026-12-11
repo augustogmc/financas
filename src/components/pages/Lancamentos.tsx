@@ -56,7 +56,7 @@ const { canWrite, fType, setFType, fDesc, setFDesc, fAmount, setFAmount, fCatego
     {filtered.length === 0 ? <p className="muted">Nenhum lançamento com esses filtros.</p> : (
       <table><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Valor</th><th /></tr></thead>
         <tbody>{filtered.map((t) => (
-          <tr key={t.id}><td>{t.date}</td><td>{t.description}</td><td>{t.category}</td>
+          <tr key={t.id}><td>{t.date}</td><td>{t.description}{t.source === "pluggy" && <span className="muted"> · Pluggy</span>}</td><td>{t.category}</td>
             <td className={t.type === "receita" ? "pos" : "neg"}>{t.type === "receita" ? "+" : "−"} {brl(Number(t.amount))}</td>
             <td>{canWrite && (
               <span className="row">

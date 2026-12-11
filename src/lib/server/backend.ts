@@ -120,7 +120,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.32.0";
+export const BACKEND_VERSION = "1.33.0";
 
 export class HttpError extends Error {
   status: number;
@@ -2414,11 +2414,22 @@ export const savePluggyItem = makeSavePluggyItem();
 export const listPluggyItems: Handler = async (auth) => {
   const { data, error } = await auth.db
     .from("pluggy_items")
-    .select("id,item_id,institution_name,status,consent_expires_at,created_at")
+    .select("id,item_id,institution_name,status,consent_expires_at,last_synced_at,created_at")
     .eq("user_id", auth.userId)
     .order("created_at", { ascending: false });
   if (error) throw httpError(400, "Não consegui listar as conexões com o banco.");
   return { entityType: "pluggy_item", entityId: null, result: { items: data ?? [] } };
+};
+
+/** GET /api/pluggy/accounts — lista as contas sincronizadas do usuário. */
+export const listPluggyAccounts: Handler = async (auth) => {
+  const { data, error } = await auth.db
+    .from("pluggy_accounts")
+    .select("id,item_id,account_id,name,type,subtype,balance,currency,updated_at")
+    .eq("user_id", auth.userId)
+    .order("name", { ascending: true });
+  if (error) throw httpError(400, "Não consegui listar as contas do banco.");
+  return { entityType: "pluggy_item", entityId: null, result: { accounts: data ?? [] } };
 };
 
 export const deletePluggyItemSchema = z.object({

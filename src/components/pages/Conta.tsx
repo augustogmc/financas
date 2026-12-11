@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { useFinance } from "@/components/finance";
+import { brl } from "@/lib/format";
 import { supabase } from "@/lib/supabase";
 import { Download, KeyRound, Landmark, Save } from "lucide-react";
 
@@ -17,8 +18,30 @@ type PluggyItemRow = {
   institution_name: string | null;
   status: string;
   consent_expires_at: string | null;
+  last_synced_at: string | null;
   created_at: string;
 };
+
+/** Conta da Pluggy sincronizada (v1.33.0): saldo exibido na Conta. */
+type PluggyAccountRow = {
+  id: string;
+  item_id: string;
+  account_id: string;
+  name: string;
+  type: string;
+  subtype: string | null;
+  balance: number;
+  currency: string;
+  updated_at: string;
+};
+
+/** Rótulo do subtipo da conta da Pluggy. */
+function pluggyAccountLabel(a: PluggyAccountRow): string {
+  if (a.subtype === "CHECKING_ACCOUNT") return "Conta corrente";
+  if (a.subtype === "SAVINGS_ACCOUNT") return "Poupança";
+  if (a.subtype === "CREDIT_CARD") return "Cartão de crédito";
+  return a.type === "CREDIT" ? "Crédito" : "Conta";
+}
 
 /** Chama a API do back-end com o JWT da sessão (mesmo padrão do ChatPanel). */
 async function pluggyFetch(
@@ -38,14 +61,16 @@ async function pluggyFetch(
 }
 
 export default function ContaPage() {
-const { email, household, members, canWrite, newPassword, setNewPassword, confirmPassword, setConfirmPassword, passMsg, changePassword, incomeInput, setIncomeInput, incomeMsg, saveIncome, linkPassword, setLinkPassword, generateLinkCode, linkLoading, linkMsg, linkCode, linkExpires, exportAccount, accountExportLoading, accountExportMsg, deleteAccount, deleteLoading, deleteConfirm, setDeleteConfirm, deleteMsg, setDeleteMsg } = useFinance();
+const { email, household, members, canWrite, load, newPassword, setNewPassword, confirmPassword, setConfirmPassword, passMsg, changePassword, incomeInput, setIncomeInput, incomeMsg, saveIncome, linkPassword, setLinkPassword, generateLinkCode, linkLoading, linkMsg, linkCode, linkExpires, exportAccount, accountExportLoading, accountExportMsg, deleteAccount, deleteLoading, deleteConfirm, setDeleteConfirm, deleteMsg, setDeleteMsg } = useFinance();
 
   // Conectar banco via Pluggy (v1.32.0): o connect token vem do servidor
   // e o widget abre aqui; o itemId é guardado no onSuccess, porque o
   // GET /v2/items não existe para contas do Meu Pluggy.
   const [pluggyItems, setPluggyItems] = useState<PluggyItemRow[]>([]);
+  const [pluggyAccounts, setPluggyAccounts] = useState<PluggyAccountRow[]>([]);
   const [pluggyMsg, setPluggyMsg] = useState("");
   const [pluggyLoading, setPluggyLoading] = useState(false);
+  const [pluggySyncing, setPluggySyncing] = useState(false);
   const [connectToken, setConnectToken] = useState<string | null>(null);
   const [widgetOpen, setWidgetOpen] = useState(false);
 
@@ -55,7 +80,40 @@ const { email, household, members, canWrite, newPassword, setNewPassword, confir
       setPluggyItems(json.items as PluggyItemRow[]);
     }
   }, []);
-  useEffect(() => { void loadPluggyItems(); }, [loadPluggyItems]);
+  const loadPluggyAccounts = useCallback(async () => {
+    const { status, json } = await pluggyFetch("/api/pluggy/accounts", "GET");
+    if (status === 200 && Array.isArray(json.accounts)) {
+      setPluggyAccounts(json.accounts as PluggyAccountRow[]);
+    }
+  }, []);
+  useEffect(() => { void loadPluggyItems(); void loadPluggyAccounts(); }, [loadPluggyItems, loadPluggyAccounts]);
+
+  /** Sincronização manual da Pluggy (v1.33.0): importa as transações e
+   * saldos agora, sem esperar o cron diário. */
+  async function syncPluggyNow() {
+    setPluggyMsg("");
+    setPluggySyncing(true);
+    try {
+      const { status, json } = await pluggyFetch("/api/pluggy/sync", "POST", {});
+      if (status !== 200) {
+        setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui sincronizar com o banco agora.");
+        return;
+      }
+      const imported = typeof json.imported === "number" ? json.imported : 0;
+      const existing = typeof json.existing === "number" ? json.existing : 0;
+      const accounts = typeof json.accounts === "number" ? json.accounts : 0;
+      setPluggyMsg(
+        imported > 0
+          ? `Sincronizado: ${imported} lançamento(s) novo(s) do banco (${existing} já existiam, ${accounts} conta(s) atualizada(s)).`
+          : `Sincronizado: nenhum lançamento novo (${existing} já existiam, ${accounts} conta(s) atualizada(s)).`
+      );
+      await loadPluggyItems();
+      await loadPluggyAccounts();
+      await load();
+    } finally {
+      setPluggySyncing(false);
+    }
+  }
 
   async function openPluggyWidget() {
     setPluggyMsg("");
@@ -81,6 +139,7 @@ const { email, household, members, canWrite, newPassword, setNewPassword, confir
     if (status === 200) {
       setPluggyMsg(`Banco conectado${name ? `: ${name}` : ""}.`);
       await loadPluggyItems();
+      await loadPluggyAccounts();
     } else {
       setPluggyMsg(typeof json.error === "string" ? json.error : "O banco conectou, mas não consegui guardar a conexão. Tente de novo.");
     }
@@ -103,6 +162,7 @@ const { email, household, members, canWrite, newPassword, setNewPassword, confir
     if (status === 200) {
       setPluggyMsg("Conexão removida do app. A autorização continua na Pluggy — para revogar, faça no Meu Pluggy ou no app do banco.");
       await loadPluggyItems();
+      await loadPluggyAccounts();
     } else {
       setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui remover a conexão agora.");
     }
@@ -193,22 +253,36 @@ const { email, household, members, canWrite, newPassword, setNewPassword, confir
     <strong>MeuPluggy</strong> — não o banco direto, nem o Sandbox.
     Cada banco que você já conectou no Meu Pluggy vira uma conexão aqui.
   </p>
-  <div style={{ marginTop: 12 }}>
+  <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
     <button className="btn-ic" onClick={() => void openPluggyWidget()} disabled={pluggyLoading}>
       <Landmark size={16} /> {pluggyLoading ? "Abrindo…" : "Conectar banco"}
     </button>
+    {pluggyItems.length > 0 && (
+      <button className="btn-ic" onClick={() => void syncPluggyNow()} disabled={pluggySyncing}>
+        {pluggySyncing ? "Sincronizando…" : "Sincronizar agora"}
+      </button>
+    )}
   </div>
   {pluggyMsg && <p>{pluggyMsg}</p>}
   {pluggyItems.length > 0 && (
     <div style={{ marginTop: 12 }}>
       <p><strong>Bancos conectados</strong></p>
       {pluggyItems.map((item) => (
-        <p key={item.id}>
-          {item.institution_name ?? "Banco"} — {item.status === "active" ? "ativo" : item.status}
-          {item.consent_expires_at ? ` · autorização até ${new Date(item.consent_expires_at).toLocaleDateString("pt-BR")}` : ""}
-          {" "}
-          <button className="ghost" onClick={() => void disconnectPluggyItem(item.item_id)}>Desconectar</button>
-        </p>
+        <div key={item.id} style={{ marginBottom: 8 }}>
+          <p style={{ margin: "0 0 4px" }}>
+            {item.institution_name ?? "Banco"} — {item.status === "active" ? "ativo" : item.status}
+            {item.consent_expires_at ? ` · autorização até ${new Date(item.consent_expires_at).toLocaleDateString("pt-BR")}` : ""}
+            {item.last_synced_at ? ` · última sincronização ${new Date(item.last_synced_at).toLocaleDateString("pt-BR")}` : ""}
+            {" "}
+            <button className="ghost" onClick={() => void disconnectPluggyItem(item.item_id)}>Desconectar</button>
+          </p>
+          {pluggyAccounts.filter((a) => a.item_id === item.id).map((a) => (
+            <p key={a.id} className="muted" style={{ margin: "0 0 2px 12px" }}>
+              {a.name} · {pluggyAccountLabel(a)} · {brl(Number(a.balance))}
+              {` · atualizado em ${new Date(a.updated_at).toLocaleDateString("pt-BR")}`}
+            </p>
+          ))}
+        </div>
       ))}
       <p className="muted">
         Desconectar remove a conexão só daqui: a autorização continua na

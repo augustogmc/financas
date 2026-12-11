@@ -10,6 +10,8 @@ export interface Transaction {
   category: string;
   date: string; // YYYY-MM-DD
   created_at: string;
+  /** Origem do lançamento: 'manual' ou 'pluggy' (v1.33.0). */
+  source?: string;
 }
 
 export interface Budget {
