@@ -1,15 +1,17 @@
 import { NextResponse } from "next/server";
 import { authenticate, requireNoServiceRole } from "@/lib/server/backend";
-import { runPluggySync } from "@/lib/server/pluggySync";
+import { runPluggySync, pluggySyncResponse } from "@/lib/server/pluggySync";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /**
- * Sincronização manual da Pluggy (v1.33.0): POST /api/pluggy/sync.
- * Exige o JWT do app e sincroniza só os itens do usuário autenticado.
- *
+ * Sincronização manual da Pluggy (v1.33.0, erro honesto na v1.33.1):
+ * POST /api/pluggy/sync. Exige o JWT do app e sincroniza só os itens
+ * do usuário autenticado. Se algum item falhar, a resposta carrega
+ * ok: false + a mensagem do item (ver pluggySyncResponse) — nunca
+ * "ok: true" com um item em erro.
  * Não usa runAudited de propósito: a auditoria da sincronização é uma
  * linha por item, com item_id e contagens (importadas / já existentes /
  * ignoradas), gravada pelo motor via log_pluggy_sync (migração 0016) —
@@ -22,7 +24,8 @@ export async function POST(req: Request) {
     requireNoServiceRole();
     const auth = await authenticate(req.headers.get("authorization"));
     const result = await runPluggySync({ db: auth.db, userIdFilter: auth.userId });
-    return NextResponse.json({ ok: true, ...result });
+    const { status, body } = pluggySyncResponse(result);
+    return NextResponse.json(body, { status });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Erro interno.";
     const status = message.includes("não configurada") ? 503 : 500;

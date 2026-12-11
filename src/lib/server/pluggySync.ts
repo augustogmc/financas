@@ -1,4 +1,4 @@
-// Sincronização Pluggy (v1.33.0): importa transações e saldos do item
+// Sincronização Pluggy (v1.33.1): importa transações e saldos do item
 // MeuPluggy para o app — cron diário + botão manual na Conta.
 //
 // O motor é puro em relação ao back-end: não importa nada de
@@ -8,6 +8,12 @@
 // insert_pluggy_transaction, mark_pluggy_item_* e log_pluggy_sync) — é
 // o único caminho do cron (sem JWT) para gravar, no mesmo padrão da
 // get_due_fixed_bills (migração 0011).
+//
+// Transações vão pelo endpoint v2 (cursor) via fetchAllTransactions:
+// o GET /transactions legado devolve 410 Gone (ENDPOINT_DEPRECATED)
+// para aplicações criadas a partir de 02/06/2026 — a nossa é de
+// 11/12/2026. O método legado fetchTransactions está @deprecated no
+// SDK 0.98.0 e não pode mais ser usado.
 //
 // Escopo mínimo: só contas + transações. Não persiste identidade, CPF,
 // agência/conta, crédito, empréstimos nem investimentos (owner e
@@ -309,6 +315,43 @@ export function mapPluggyTransaction(
   };
 }
 
+// --- Erro real, nunca "Erro interno." genérico -------------------------------
+//
+// O SDK da Pluggy rejeita com o corpo do erro da API (objeto simples,
+// não Error) — ex.: { code: "ENDPOINT_DEPRECATED", codeDescription:
+// "This endpoint is deprecated. Use GET /v2/transactions..." }. O catch
+// antigo fazia `err instanceof Error ? err.message : "Erro interno."`,
+// por isso a auditoria da primeira sincronização real só dizia
+// "Erro interno." e o motivo (410 Gone) nunca aparecia em lugar nenhum.
+
+/**
+ * Extrai a mensagem real de um valor rejeitado, mesmo quando não é
+ * Error. Só cai em "Erro interno." quando não há nenhuma informação.
+ */
+export function pluggyErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || "Erro interno.";
+  if (typeof err === "string" && err.trim()) return err;
+  if (err && typeof err === "object") {
+    const o = err as Record<string, unknown>;
+    const code = typeof o.code === "string" && o.code ? o.code : "";
+    const status =
+      typeof o.status === "number"
+        ? String(o.status)
+        : typeof o.statusCode === "number"
+          ? String(o.statusCode)
+          : "";
+    const detail =
+      (typeof o.message === "string" && o.message) ||
+      (typeof o.codeDescription === "string" && o.codeDescription) ||
+      "";
+    const label = [code, status].filter(Boolean).join(" ");
+    if (label && detail) return `Pluggy (${label}): ${detail}`;
+    if (label) return `Pluggy (${label})`;
+    if (detail) return detail;
+  }
+  return "Erro interno.";
+}
+
 // --- Motor da sincronização --------------------------------------------------
 
 /** Erro de autorização na Pluggy (consentimento vencido/revogado). */
@@ -416,44 +459,38 @@ async function syncOneItem(
         throw new Error(`Falha ao gravar conta da Pluggy: ${accError.message}`);
       }
       result.accounts += 1;
-      // O filtro `from` da API é "maior que a data" — pedir um dia antes
-      // e filtrar no código por >= PLUGGY_SYNC_FROM garante não perder
-      // as transações do próprio dia 2026-12-11.
-      let page = 1;
-      let totalPages = 1;
-      do {
-        const txPage = await pluggy.fetchTransactions(account.id, {
-          from: "2026-12-10",
-          page,
-          pageSize: 500,
-        });
-        totalPages = txPage.totalPages ?? 1;
-        for (const tx of txPage.results ?? []) {
-          const mapped = mapPluggyTransaction(tx);
-          if (!mapped) {
-            result.skipped += 1;
-            continue;
-          }
-          const { data: inserted, error: insError } = await db.rpc(
-            "insert_pluggy_transaction",
-            {
-              p_item_id: item.id,
-              p_type: mapped.type,
-              p_description: mapped.description,
-              p_amount: mapped.amount,
-              p_category: mapped.category,
-              p_date: mapped.date,
-              p_external_id: mapped.externalId,
-            }
-          );
-          if (insError) {
-            throw new Error(`Falha ao gravar lançamento importado: ${insError.message}`);
-          }
-          if (inserted) result.imported += 1;
-          else result.existing += 1;
+      // Endpoint v2 (cursor): o GET /transactions legado devolve 410 Gone
+      // para aplicações criadas a partir de 02/06/2026 — a nossa é de
+      // 11/12/2026. dateFrom é >= (não >), então pedir o corte direto;
+      // o filtro em código por >= PLUGGY_SYNC_FROM fica como rede de
+      // segurança (mapPluggyTransaction já descarta o resto).
+      const transactions = await pluggy.fetchAllTransactions(account.id, {
+        dateFrom: PLUGGY_SYNC_FROM,
+      });
+      for (const tx of transactions ?? []) {
+        const mapped = mapPluggyTransaction(tx);
+        if (!mapped) {
+          result.skipped += 1;
+          continue;
         }
-        page += 1;
-      } while (page <= totalPages);
+        const { data: inserted, error: insError } = await db.rpc(
+          "insert_pluggy_transaction",
+          {
+            p_item_id: item.id,
+            p_type: mapped.type,
+            p_description: mapped.description,
+            p_amount: mapped.amount,
+            p_category: mapped.category,
+            p_date: mapped.date,
+            p_external_id: mapped.externalId,
+          }
+        );
+        if (insError) {
+          throw new Error(`Falha ao gravar lançamento importado: ${insError.message}`);
+        }
+        if (inserted) result.imported += 1;
+        else result.existing += 1;
+      }
     }
     const { error: markError } = await db.rpc("mark_pluggy_item_synced", {
       p_item_id: item.id,
@@ -481,9 +518,12 @@ async function syncOneItem(
       }
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Erro interno.";
+    const message = pluggyErrorMessage(err);
     result.status = "error";
     result.error = message;
+    // O motivo real precisa aparecer nos Runtime Logs da Vercel — a rota
+    // manual não vê o erro do item (ele vira resumo), então logar aqui.
+    console.error("[pluggy-sync]", message);
     if (err instanceof PluggyAuthError) {
       const { error: markError } = await db.rpc("mark_pluggy_item_error", {
         p_item_id: item.id,
@@ -496,6 +536,29 @@ async function syncOneItem(
   }
   await auditSync(db, item, result);
   return result;
+}
+
+/**
+ * Resposta da sincronização manual (v1.33.1): se algum item falhou, a
+ * resposta sinaliza a falha — nunca "ok: true" com um item em erro.
+ * A v1.33.0 devolvia ok: true mesmo com o item em erro, e a Conta
+ * mostrava "Sincronizado" enquanto a auditoria dizia "Erro interno.".
+ * O 502 cai no ramo de erro da Conta, que exibe a mensagem do item.
+ * (Fica aqui, não na rota: o Next só aceita os exports padrão de rota
+ * nos arquivos route.ts.)
+ */
+export function pluggySyncResponse(result: PluggySyncSummary): {
+  status: number;
+  body: Record<string, unknown>;
+} {
+  const failed = result.items.filter((i) => i.status === "error");
+  if (failed.length > 0) {
+    const error = failed
+      .map((i) => `${i.institutionName ?? "Banco"}: ${i.error ?? "falha na sincronização"}`)
+      .join(" ");
+    return { status: 502, body: { ok: false, error, ...result } };
+  }
+  return { status: 200, body: { ok: true, ...result } };
 }
 
 /**

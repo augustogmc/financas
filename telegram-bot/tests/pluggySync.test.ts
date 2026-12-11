@@ -1,5 +1,6 @@
-// Testes da sincronização Pluggy (v1.33.0): mapeamento, dedupe, filtro de
-// data, erro de autorização e aviso de vencimento.
+// Testes da sincronização Pluggy (v1.33.0, v2 + erro honesto na v1.33.1):
+// mapeamento, dedupe, filtro de data, erro de autorização, aviso de
+// vencimento, mensagem real de erro do SDK e resposta honesta da rota.
 // Tudo puro e determinístico: nenhum teste chama a Pluggy, o Supabase, o
 // Telegram ou a rede — o SDK e o fetch são mockados, e o "banco" é um
 // stub de rpc(). Roda com: npm test (no telegram-bot).
@@ -11,8 +12,11 @@ import {
   mapPluggyCategory,
   mapPluggyTransaction,
   runPluggySync,
+  pluggyErrorMessage,
+  pluggySyncResponse,
   PLUGGY_SYNC_FROM,
 } from "../../src/lib/server/pluggySync.js";
+import type { PluggySyncItemResult, PluggySyncSummary } from "../../src/lib/server/pluggySync.js";
 
 const ITEM_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const USER_ID = "11111111-1111-4111-8111-111111111111";
@@ -173,7 +177,10 @@ function fakePluggyClient(overrides: Partial<PluggyClient> = {}): PluggyClient {
       total: 1,
       totalPages: 1,
     }),
-    fetchTransactions: async () => ({ results: [], page: 1, total: 0, totalPages: 1 }),
+    fetchAllTransactions: async () => [],
+    fetchTransactions: async () => {
+      throw new Error("fetchTransactions legado não deve ser chamado (v1.33.1 usa o v2)");
+    },
     ...overrides,
   } as unknown as PluggyClient;
 }
@@ -209,17 +216,12 @@ test("runPluggySync: importa novas, conta existentes, ignora antigas e audita s�
       log_pluggy_sync: () => null,
     });
     const client = fakePluggyClient({
-      fetchTransactions: async () => ({
-        results: [
-          baseTx({ id: "tx-new", date: new Date("2026-12-15T00:00:00.000Z") }),
-          baseTx({ id: "tx-new", date: new Date("2026-12-16T00:00:00.000Z") }),
-          baseTx({ id: "tx-old", date: new Date("2026-12-10T00:00:00.000Z") }),
-          baseTx({ id: "tx-zero", amount: 0 }),
-        ],
-        page: 1,
-        total: 4,
-        totalPages: 1,
-      }),
+      fetchAllTransactions: async () => [
+        baseTx({ id: "tx-new", date: new Date("2026-12-15T00:00:00.000Z") }),
+        baseTx({ id: "tx-new", date: new Date("2026-12-16T00:00:00.000Z") }),
+        baseTx({ id: "tx-old", date: new Date("2026-12-10T00:00:00.000Z") }),
+        baseTx({ id: "tx-zero", amount: 0 }),
+      ],
     });
     const summary = await runPluggySync({
       db,
@@ -306,7 +308,7 @@ test("runPluggySync: item com LOGIN_ERROR é marcado com erro e os demais contin
   });
 });
 
-test("runPluggySync: paginação busca todas as páginas de transações", async () => {
+test("runPluggySync: usa fetchAllTransactions (v2) com dateFrom 2026-12-11 e nunca o legado", async () => {
   await withPluggyEnv(async () => {
     const { db } = fakeDb({
       get_active_pluggy_items: () => [pluggyItemRow()],
@@ -316,16 +318,45 @@ test("runPluggySync: paginação busca todas as páginas de transações", async
       mark_pluggy_item_error: () => null,
       log_pluggy_sync: () => null,
     });
-    let pages = 0;
+    const seen: { accountId: string; options: unknown }[] = [];
     const client = fakePluggyClient({
-      fetchTransactions: async (_accountId: string, options?: { page?: number }) => {
-        pages += 1;
-        const page = options?.page ?? 1;
-        return {
-          results: [baseTx({ id: `tx-p${page}` })],
-          page,
-          total: 2,
-          totalPages: 2,
+      fetchAllTransactions: async (accountId: string, options?: { dateFrom?: string }) => {
+        seen.push({ accountId, options });
+        return [baseTx({ id: "tx-v2-1" }), baseTx({ id: "tx-v2-2" })];
+      },
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      now: new Date("2026-12-20T12:00:00.000Z"),
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.accountId, "acc-1");
+    assert.equal((seen[0]?.options as { dateFrom?: string }).dateFrom, "2026-12-11");
+    assert.equal((seen[0]?.options as { dateFrom?: string }).dateFrom, PLUGGY_SYNC_FROM);
+    assert.equal(summary.imported, 2);
+    assert.equal(summary.items[0]?.status, "ok");
+  });
+});
+
+test("runPluggySync: SDK rejeitando com objeto simples preserva a mensagem real (nunca 'Erro interno.')", async () => {
+  await withPluggyEnv(async () => {
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: () => true,
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    // O formato que o SDK devolve quando a API recusa: corpo do erro,
+    // objeto simples — foi o caso do 410 ENDPOINT_DEPRECATED da v1.33.0.
+    const client = fakePluggyClient({
+      fetchAllTransactions: async () => {
+        throw {
+          code: "ENDPOINT_DEPRECATED",
+          codeDescription:
+            "This endpoint is deprecated. Use GET /v2/transactions with cursor pagination instead.",
         };
       },
     });
@@ -334,9 +365,95 @@ test("runPluggySync: paginação busca todas as páginas de transações", async
       createClient: () => client,
       now: new Date("2026-12-20T12:00:00.000Z"),
     });
-    assert.equal(pages, 2);
-    assert.equal(summary.imported, 2);
+    assert.equal(summary.items[0]?.status, "error");
+    const message = summary.items[0]?.error ?? "";
+    assert.ok(message.includes("ENDPOINT_DEPRECATED"), `mensagem devia ter o código: ${message}`);
+    assert.ok(message.includes("deprecated"), `mensagem devia ter o detalhe: ${message}`);
+    assert.ok(!message.includes("Erro interno"), `não pode ser genérico: ${message}`);
+    // A auditoria registra o erro real — é o que permite diagnosticar.
+    const audit = calls.find((c) => c.fn === "log_pluggy_sync");
+    assert.ok(audit, "log_pluggy_sync deveria ter sido chamado");
+    assert.ok(
+      String(audit.args.p_error ?? "").includes("ENDPOINT_DEPRECATED"),
+      "auditoria devia ter o erro real"
+    );
   });
+});
+
+test("pluggyErrorMessage: Error, string, objeto com message e objeto vazio", () => {
+  assert.equal(pluggyErrorMessage(new Error("Falha de rede")), "Falha de rede");
+  assert.equal(pluggyErrorMessage("texto solto"), "texto solto");
+  assert.equal(
+    pluggyErrorMessage({ code: "SOME_CODE", message: "Algo deu errado" }),
+    "Pluggy (SOME_CODE): Algo deu errado"
+  );
+  assert.equal(
+    pluggyErrorMessage({ status: 410, code: "ENDPOINT_DEPRECATED", codeDescription: "Use o v2." }),
+    "Pluggy (ENDPOINT_DEPRECATED 410): Use o v2."
+  );
+  // Sem nenhuma informação, aí sim o genérico.
+  assert.equal(pluggyErrorMessage({}), "Erro interno.");
+  assert.equal(pluggyErrorMessage(undefined), "Erro interno.");
+  assert.equal(pluggyErrorMessage(null), "Erro interno.");
+});
+
+function summaryWithItems(items: PluggySyncItemResult[]): PluggySyncSummary {
+  return {
+    items,
+    imported: items.reduce((n, i) => n + i.imported, 0),
+    existing: items.reduce((n, i) => n + i.existing, 0),
+    skipped: items.reduce((n, i) => n + i.skipped, 0),
+    accounts: items.reduce((n, i) => n + i.accounts, 0),
+    warnings: 0,
+  };
+}
+
+function syncItemResult(overrides: Partial<PluggySyncItemResult> = {}): PluggySyncItemResult {
+  return {
+    itemId: ITEM_ID,
+    pluggyItemId: "pluggy-item-1",
+    institutionName: "MeuPluggy",
+    imported: 2,
+    existing: 1,
+    skipped: 0,
+    accounts: 1,
+    status: "ok",
+    consentExpiresAt: "2027-12-11T18:20:41.836Z",
+    warningSent: false,
+    ...overrides,
+  };
+}
+
+test("pluggySyncResponse: ok quando tudo passou, falha com a mensagem quando um item tem erro", () => {
+  const ok = pluggySyncResponse(summaryWithItems([syncItemResult()]));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.ok, true);
+  assert.equal(ok.body.imported, 2);
+
+  const failed = pluggySyncResponse(
+    summaryWithItems([
+      syncItemResult(),
+      syncItemResult({
+        itemId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        pluggyItemId: "pluggy-item-2",
+        status: "error",
+        error: "Pluggy (ENDPOINT_DEPRECATED): This endpoint is deprecated.",
+        imported: 0,
+      }),
+    ])
+  );
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.ok, false);
+  assert.ok(
+    String(failed.body.error).includes("ENDPOINT_DEPRECATED"),
+    "a resposta devia carregar a mensagem do item"
+  );
+  assert.ok(
+    String(failed.body.error).includes("MeuPluggy"),
+    "a resposta devia dizer qual instituição falhou"
+  );
+  // Os itens continuam na resposta para a Conta exibir o detalhe.
+  assert.equal((failed.body.items as PluggySyncItemResult[]).length, 2);
 });
 
 test("runPluggySync: aviso de vencimento só quando faltam menos de 30 dias e há chat", async () => {

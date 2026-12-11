@@ -88,13 +88,19 @@ const { email, household, members, canWrite, load, newPassword, setNewPassword, 
   }, []);
   useEffect(() => { void loadPluggyItems(); void loadPluggyAccounts(); }, [loadPluggyItems, loadPluggyAccounts]);
 
-  /** Sincronização manual da Pluggy (v1.33.0): importa as transações e
-   * saldos agora, sem esperar o cron diário. */
+  /** Sincronização manual da Pluggy (v1.33.0, erro honesto na v1.33.1):
+   * importa as transações e saldos agora, sem esperar o cron diário.
+   * Mesmo com falha a sincronização pode ter atualizado saldos (as
+   * contas são gravadas antes das transações) — recarregar sempre, e
+   * mostrar a mensagem de erro do item em vez de "Sincronizado". */
   async function syncPluggyNow() {
     setPluggyMsg("");
     setPluggySyncing(true);
     try {
       const { status, json } = await pluggyFetch("/api/pluggy/sync", "POST", {});
+      await loadPluggyItems();
+      await loadPluggyAccounts();
+      await load();
       if (status !== 200) {
         setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui sincronizar com o banco agora.");
         return;
@@ -107,9 +113,6 @@ const { email, household, members, canWrite, load, newPassword, setNewPassword, 
           ? `Sincronizado: ${imported} lançamento(s) novo(s) do banco (${existing} já existiam, ${accounts} conta(s) atualizada(s)).`
           : `Sincronizado: nenhum lançamento novo (${existing} já existiam, ${accounts} conta(s) atualizada(s)).`
       );
-      await loadPluggyItems();
-      await loadPluggyAccounts();
-      await load();
     } finally {
       setPluggySyncing(false);
     }
