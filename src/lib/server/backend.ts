@@ -121,7 +121,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.34.0";
+export const BACKEND_VERSION = "1.34.1";
 
 export class HttpError extends Error {
   status: number;
@@ -133,6 +133,22 @@ export class HttpError extends Error {
 
 function httpError(status: number, message: string): HttpError {
   return new HttpError(status, message);
+}
+
+/**
+ * v1.34.1: status HTTP de um erro lançado no back-end, para o catch das
+ * rotas. Preserva o status do HttpError (ex.: 401 do authenticate quando
+ * falta JWT ou o JWT é inválido); "não configurada" (integração ausente,
+ * ex.: PLUGGY_CLIENT_ID/SECRET) vira 503; o resto, 500. Antes, o catch
+ * das rotas da Pluggy fixava 500/503 pelo texto da mensagem e um 401
+ * legítimo virava 500 — a proteção funcionava, mas o código estava
+ * errado (sem login, POST /api/pluggy/backfill respondia 500).
+ */
+export function httpErrorStatus(err: unknown): number {
+  const message = err instanceof Error ? err.message : "";
+  if (message.includes("não configurada")) return 503;
+  if (err instanceof HttpError) return err.status;
+  return 500;
 }
 
 // --- Ambiente (leitura preguiçosa; nada é exigido na importação) ---------

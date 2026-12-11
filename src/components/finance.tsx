@@ -5,6 +5,7 @@ import { supabase, createEphemeralClient } from "@/lib/supabase";
 import type { LucideIcon } from "lucide-react";
 import { monthKey, todayISO } from "@/lib/format";
 import { DEFAULT_CATEGORIES, isEssentialCategory } from "@/lib/categories";
+import { fetchAllTransactions } from "@/lib/fetchAllTransactions";
 import { type MonthlyReport } from "../../telegram-bot/src/monthlyReport.js";
 import type { AuditLog, Budget, FixedBill, Goal, Household, HouseholdMember, InstallmentPlan, Transaction, TransactionType } from "@/lib/types";
 
@@ -299,7 +300,12 @@ export function FinanceProvider({ email, children }: { email: string; children: 
       const { data: sess } = await supabase.auth.getSession();
       const uid = sess.session?.user.id ?? "";
       const [{ data: tx, error: e1 }, { data: bd, error: e2 }, { data: gl, error: e3 }, { data: fb, error: e4 }, ipRes, { data: pf }, projRes, recRes, progRes, repRes] = await Promise.all([
-        supabase.from("transactions").select("*").order("date", { ascending: false }).limit(1000),
+        // v1.34.1: carga paginada sem teto (fetchAllTransactions) — o
+        // .limit(1000) anterior deixava os lançamentos mais antigos fora
+        // (incluindo a abertura do backfill) e o saldo da tela saía
+        // errado. O shouldContinue aborta as páginas restantes se uma
+        // carga mais recente começou (guarda de sequência).
+        fetchAllTransactions<Transaction>(supabase, { shouldContinue: () => mySeq === loadSeq.current }),
         supabase.from("budgets").select("*").eq("month", month),
         supabase.from("goals").select("*").order("created_at", { ascending: true }),
         supabase.from("fixed_bills").select("*").order("due_day", { ascending: true }),

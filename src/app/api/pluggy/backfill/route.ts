@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { authenticate, requireNoServiceRole } from "@/lib/server/backend";
+import { authenticate, httpErrorStatus, requireNoServiceRole } from "@/lib/server/backend";
 import { runPluggySync, pluggySyncResponse } from "@/lib/server/pluggySync";
 
 export const runtime = "nodejs";
@@ -35,7 +35,9 @@ export async function POST(req: Request) {
     return NextResponse.json(body, { status });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Erro interno.";
-    const status = message.includes("não configurada") ? 503 : 500;
+    // v1.34.1: preserva o status do HttpError (401 sem JWT) em vez de
+    // fixar 500 — ver httpErrorStatus.
+    const status = httpErrorStatus(err);
     console.error("[pluggy-backfill]", message);
     return NextResponse.json({ error: message }, { status });
   }
