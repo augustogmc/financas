@@ -130,7 +130,9 @@ function fakeDb(handlers: Record<string, (args: Record<string, unknown>) => unkn
       calls.push({ fn, args });
       const handler = handlers[fn];
       if (!handler) throw new Error(`rpc não mockado: ${fn}`);
-      return { data: handler(args), error: null };
+      // await: handlers podem ser assíncronos (ex.: atraso simulado
+      // no teste de volume da v1.34.0).
+      return { data: await handler(args), error: null };
     },
   };
   return { db: db as unknown as SupabaseClient, calls };
@@ -526,8 +528,7 @@ test("runPluggySync: aviso de vencimento só quando faltam menos de 30 dias e h�
   });
 });
 
-test("runPluggySync: sem credenciais falha fechado antes de chamar o SDK", async () => {
-  const savedId = process.env.PLUGGY_CLIENT_ID;
+test("runPluggySync: sem credenciais falha fechado antes de chamar o SDK", async () => {  const savedId = process.env.PLUGGY_CLIENT_ID;
   const savedSecret = process.env.PLUGGY_CLIENT_SECRET;
   delete process.env.PLUGGY_CLIENT_ID;
   delete process.env.PLUGGY_CLIENT_SECRET;
@@ -577,5 +578,390 @@ test("runPluggySync: userIdFilter sincroniza só os itens do usuário", async ()
     assert.equal(summary.items.length, 1);
     assert.equal(summary.items[0]?.pluggyItemId, "pluggy-item-1");
     assert.ok(!calls.some((c) => c.fn === "mark_pluggy_item_synced" && c.args.p_item_id === "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"));
+  });
+});
+
+// --- Backfill 12 meses + saldo inicial (v1.34.0) ------------------------------
+
+function backfillClient(
+  txByAccount: Record<string, ReturnType<typeof baseTx>[]>
+): {
+  client: PluggyClient;
+  seen: { accountId: string; options: unknown }[];
+} {
+  const seen: { accountId: string; options: unknown }[] = [];
+  const client = fakePluggyClient({
+    fetchAccounts: async () => ({
+      results: [
+        {
+          id: "acc-1",
+          itemId: "pluggy-item-1",
+          type: "BANK",
+          subtype: "CHECKING_ACCOUNT",
+          name: "Conta Corrente",
+          balance: 1234.56,
+          currencyCode: "BRL",
+        },
+        {
+          id: "acc-2",
+          itemId: "pluggy-item-1",
+          type: "CREDIT",
+          subtype: "CREDIT_CARD",
+          name: "Cartão",
+          balance: 3936.77,
+          currencyCode: "BRL",
+        },
+      ],
+      page: 1,
+      total: 2,
+      totalPages: 1,
+    }),
+    fetchAllTransactions: async (accountId: string, options?: { dateFrom?: string }) => {
+      seen.push({ accountId, options });
+      return txByAccount[accountId] ?? [];
+    },
+  });
+  return { client, seen };
+}
+
+test("runPluggySync backfill: dateFrom 2025-12-11, dedupe dos 25, fatura pulada e abertura criada", async () => {
+  await withPluggyEnv(async () => {
+    // 25 lançamentos já importados (dedupe: o insert devolve false).
+    const inserted = new Set<string>(
+      Array.from({ length: 25 }, (_, i) => `tx-old-${i + 1}`)
+    );
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: (args) => {
+        const key = String(args.p_external_id);
+        if (inserted.has(key)) return false;
+        inserted.add(key);
+        return true;
+      },
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    const oldTxs = Array.from({ length: 25 }, (_, i) =>
+      baseTx({
+        id: `tx-old-${i + 1}`,
+        date: new Date(`2026-${String((i % 11) + 1).padStart(2, "0")}-15T00:00:00.000Z`),
+        amount: -10,
+        description: `Gasto antigo ${i + 1}`,
+      })
+    );
+    const { client, seen } = backfillClient({
+      "acc-1": [
+        ...oldTxs,
+        baseTx({ id: "tx-new-1", date: new Date("2026-01-15T00:00:00.000Z"), amount: -20 }),
+        baseTx({ id: "tx-new-2", date: new Date("2026-03-10T00:00:00.000Z"), amount: -20 }),
+        baseTx({ id: "tx-new-3", date: new Date("2026-06-20T00:00:00.000Z"), amount: -20 }),
+        // Antes da janela do backfill: ignorado.
+        baseTx({ id: "tx-pre", date: new Date("2025-12-10T00:00:00.000Z"), amount: -99 }),
+        baseTx({ id: "tx-zero", amount: 0 }),
+        // Pagamento de fatura: pula (não conta duas vezes).
+        baseTx({
+          id: "tx-fatura",
+          date: new Date("2026-11-05T00:00:00.000Z"),
+          amount: -500,
+          description: "Pagamento de fatura",
+          category: "credit card payment",
+        }),
+      ],
+      "acc-2": [
+        baseTx({ id: "tx-today", date: new Date("2026-12-11T00:00:00.000Z"), amount: -3.9 }),
+        // Parcelas futuras entram (data > hoje) mas não entram na soma da abertura.
+        baseTx({ id: "tx-fut-1", date: new Date("2027-01-15T00:00:00.000Z"), amount: -100 }),
+        baseTx({ id: "tx-fut-2", date: new Date("2027-02-15T00:00:00.000Z"), amount: -100 }),
+      ],
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      backfill: true,
+      now: new Date("2026-12-11T12:00:00.000Z"),
+    });
+    // dateFrom 12 meses atrás, nas duas contas.
+    assert.equal(seen.length, 2);
+    for (const s of seen) {
+      assert.equal((s.options as { dateFrom?: string }).dateFrom, "2025-12-11");
+    }
+    // 6 novos (3 antigos + 1 de hoje + 2 futuros), 25 já existiam,
+    // 3 ignorados (pré-janela, zero, fatura).
+    assert.equal(summary.imported, 6);
+    assert.equal(summary.existing, 25);
+    assert.equal(summary.skipped, 3);
+    assert.equal(summary.accounts, 2);
+    assert.equal(summary.items[0]?.status, "ok");
+    // A fatura não foi inserida.
+    assert.ok(
+      !calls.some(
+        (c) => c.fn === "insert_pluggy_transaction" && c.args.p_external_id === "tx-fatura"
+      ),
+      "pagamento de fatura não pode ser inserido"
+    );
+    // Abertura: 1234,56 − (−250 − 60 − 3,90) = 1548,46, receita.
+    assert.equal(summary.items[0]?.openingCreated, true);
+    const opening = calls.find(
+      (c) =>
+        c.fn === "insert_pluggy_transaction" &&
+        c.args.p_external_id === "opening-balance-pluggy-item-1"
+    );
+    assert.ok(opening, "a abertura deveria ter sido inserida");
+    assert.equal(opening.args.p_type, "receita");
+    assert.equal(opening.args.p_amount, 1548.46);
+    assert.equal(opening.args.p_category, "Outros");
+    assert.equal(opening.args.p_date, "2025-12-10");
+    assert.equal(opening.args.p_description, "Saldo inicial — sincronização com o banco");
+
+    // Segunda execução: nada novo, abertura NÃO recriada nem recalculada.
+    const summary2 = await runPluggySync({
+      db,
+      createClient: () => client,
+      backfill: true,
+      now: new Date("2026-12-11T12:00:00.000Z"),
+    });
+    assert.equal(summary2.imported, 0);
+    assert.equal(summary2.existing, 31);
+    assert.equal(summary2.skipped, 3);
+    assert.equal(summary2.items[0]?.openingCreated, false);
+    const openingCalls = calls.filter(
+      (c) =>
+        c.fn === "insert_pluggy_transaction" &&
+        c.args.p_external_id === "opening-balance-pluggy-item-1"
+    );
+    assert.equal(openingCalls.length, 2, "a abertura só é tentada de novo pelo dedupe");
+  });
+});
+
+test("runPluggySync backfill: abertura negativa vira despesa em Diversos", async () => {
+  await withPluggyEnv(async () => {
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: () => true,
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    // Conta corrente com R$ 100 e R$ 500 de receita importada no ano:
+    // abertura = 100 − 500 = −400 → despesa de R$ 400 (antes da janela
+    // o saldo era negativo — a conta estava no vermelho).
+    const client = fakePluggyClient({
+      fetchAccounts: async () => ({
+        results: [
+          {
+            id: "acc-1",
+            itemId: "pluggy-item-1",
+            type: "BANK",
+            subtype: "CHECKING_ACCOUNT",
+            name: "Conta Corrente",
+            balance: 100,
+            currencyCode: "BRL",
+          },
+        ],
+        page: 1,
+        total: 1,
+        totalPages: 1,
+      }),
+      fetchAllTransactions: async () => [
+        baseTx({
+          id: "tx-receita",
+          date: new Date("2026-06-01T00:00:00.000Z"),
+          type: "CREDIT",
+          amount: 500,
+          category: "Salary",
+          description: "Salário",
+        }),
+      ],
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      backfill: true,
+      now: new Date("2026-12-11T12:00:00.000Z"),
+    });
+    assert.equal(summary.items[0]?.openingCreated, true);
+    const opening = calls.find(
+      (c) =>
+        c.fn === "insert_pluggy_transaction" &&
+        c.args.p_external_id === "opening-balance-pluggy-item-1"
+    );
+    assert.ok(opening);
+    assert.equal(opening.args.p_type, "despesa");
+    assert.equal(opening.args.p_amount, 400);
+    assert.equal(opening.args.p_category, "Diversos");
+  });
+});
+
+test("runPluggySync backfill com erro não cria abertura", async () => {
+  await withPluggyEnv(async () => {
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: () => true,
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    const client = fakePluggyClient({
+      fetchAllTransactions: async () => {
+        throw { code: "SOME_ERROR", message: "Pluggy fora do ar" };
+      },
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      backfill: true,
+      now: new Date("2026-12-11T12:00:00.000Z"),
+    });
+    assert.equal(summary.items[0]?.status, "error");
+    assert.equal(summary.items[0]?.openingCreated, false);
+    assert.ok(
+      !calls.some(
+        (c) =>
+          c.fn === "insert_pluggy_transaction" &&
+          String(c.args.p_external_id ?? "").startsWith("opening-balance-")
+      ),
+      "backfill com erro não pode criar abertura"
+    );
+  });
+});
+
+test("runPluggySync: pagamento de fatura também é pulado no sync normal", async () => {
+  await withPluggyEnv(async () => {
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: () => true,
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    const client = fakePluggyClient({
+      fetchAllTransactions: async () => [
+        baseTx({
+          id: "tx-fatura",
+          date: new Date("2026-12-15T00:00:00.000Z"),
+          amount: -500,
+          description: "Pagamento de fatura",
+          category: "credit card payment",
+        }),
+        baseTx({ id: "tx-ok", date: new Date("2026-12-15T00:00:00.000Z"), amount: -50 }),
+      ],
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      now: new Date("2026-12-20T12:00:00.000Z"),
+    });
+    assert.equal(summary.imported, 1);
+    assert.equal(summary.skipped, 1);
+    assert.equal(summary.items[0]?.openingCreated, false);
+    assert.ok(
+      !calls.some(
+        (c) => c.fn === "insert_pluggy_transaction" && c.args.p_external_id === "tx-fatura"
+      )
+    );
+  });
+});
+
+test("runPluggySync: sync normal usa janela móvel de 30 dias e mantém o corte 2026-12-11", async () => {
+  await withPluggyEnv(async () => {
+    const { db } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: () => true,
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    const seen: { accountId: string; options: unknown }[] = [];
+    const client = fakePluggyClient({
+      fetchAllTransactions: async (accountId: string, options?: { dateFrom?: string }) => {
+        seen.push({ accountId, options });
+        return [
+          // Antes do corte: ignorado mesmo dentro da janela pedida.
+          baseTx({ id: "tx-antes", date: new Date("2026-12-05T00:00:00.000Z"), amount: -10 }),
+          baseTx({ id: "tx-novo", date: new Date("2027-02-10T00:00:00.000Z"), amount: -10 }),
+        ];
+      },
+    });
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      now: new Date("2027-02-15T12:00:00.000Z"),
+    });
+    assert.equal(seen.length, 1);
+    assert.equal((seen[0]?.options as { dateFrom?: string }).dateFrom, "2027-01-16");
+    assert.equal(summary.imported, 1);
+    assert.equal(summary.skipped, 1);
+  });
+});
+
+test("runPluggySync backfill: volume de ~1500 transações cabe com concorrência limitada", async () => {
+  await withPluggyEnv(async () => {
+    const TOTAL = 1500;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    let active = 0;
+    let maxActive = 0;
+    const inserted = new Set<string>();
+    const { db, calls } = fakeDb({
+      get_active_pluggy_items: () => [pluggyItemRow()],
+      upsert_pluggy_account: () => "acc-row-uuid",
+      insert_pluggy_transaction: async (args) => {
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        await sleep(2);
+        active -= 1;
+        const key = String(args.p_external_id);
+        if (inserted.has(key)) return false;
+        inserted.add(key);
+        return true;
+      },
+      mark_pluggy_item_synced: () => null,
+      mark_pluggy_item_error: () => null,
+      log_pluggy_sync: () => null,
+    });
+    const txs = Array.from({ length: TOTAL }, (_, i) => {
+      const d = new Date("2025-12-11T00:00:00.000Z");
+      d.setUTCDate(d.getUTCDate() + (i % 365));
+      return baseTx({
+        id: `tx-v-${i}`,
+        date: d,
+        amount: -(10 + (i % 90)),
+        description: `Gasto volume ${i}`,
+      });
+    });
+    const client = fakePluggyClient({
+      fetchAllTransactions: async () => txs,
+    });
+    const started = Date.now();
+    const summary = await runPluggySync({
+      db,
+      createClient: () => client,
+      backfill: true,
+      now: new Date("2026-12-11T12:00:00.000Z"),
+    });
+    const elapsedMs = Date.now() - started;
+    assert.equal(summary.items[0]?.status, "ok");
+    assert.equal(summary.imported, TOTAL);
+    assert.equal(summary.existing, 0);
+    assert.equal(summary.skipped, 0);
+    assert.ok(maxActive > 1, `inserções deveriam rodar em paralelo (maxActive=${maxActive})`);
+    assert.ok(maxActive <= 10, `concorrência limitada a 10 (maxActive=${maxActive})`);
+    // 150 lotes × ~2ms ≈ 0,3s com paralelismo; em sequência seriam
+    // 1500 × 2ms = 3s. Folga grande para o limite de 60s da rota.
+    assert.ok(elapsedMs < 5000, `backfill de volume levou ${elapsedMs}ms`);
+    // Abertura: 1234,56 − (−80850) = 82084,56.
+    assert.equal(summary.items[0]?.openingCreated, true);
+    const opening = calls.find(
+      (c) =>
+        c.fn === "insert_pluggy_transaction" &&
+        c.args.p_external_id === "opening-balance-pluggy-item-1"
+    );
+    assert.ok(opening);
+    assert.equal(opening.args.p_amount, 82084.56);
   });
 });

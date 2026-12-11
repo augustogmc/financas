@@ -23,9 +23,29 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { PluggyClient, type Account, type Item, type Transaction } from "pluggy-sdk";
 import { DEFAULT_CATEGORIES, INCOME_CATEGORIES } from "../categories.js";
+import { isPluggyBillPayment } from "../../../telegram-bot/src/projection.js";
 
 /** Só importar transações a partir da data da conexão (sem backfill). */
 export const PLUGGY_SYNC_FROM = "2026-12-11";
+
+/** Backfill (v1.34.0): quantos meses para trás importar. */
+export const PLUGGY_BACKFILL_MONTHS = 12;
+
+/** Sync normal (v1.34.0): janela móvel em dias, para pegar lançamentos
+ * postados com atraso (ex.: gasto de 05/12 que só apareceu no banco
+ * em 20/12). O corte PLUGGY_SYNC_FROM continua valendo em código. */
+export const PLUGGY_SYNC_WINDOW_DAYS = 30;
+
+/**
+ * Concorrência máxima das inserções em lote (v1.34.0): um ano de
+ * extrato pode ter centenas a poucos milhares de transações e a rota
+ * serverless tem limite de 60s — inserir uma por vez em sequência
+ * estouraria o limite. Lotes de 10 em paralelo (ver teste de volume).
+ */
+export const PLUGGY_INSERT_CONCURRENCY = 10;
+
+/** Descrição do lançamento de abertura (v1.34.0). */
+export const PLUGGY_OPENING_DESCRIPTION = "Saldo inicial — sincronização com o banco";
 
 /** Dias antes do vencimento da autorização para avisar no Telegram. */
 export const PLUGGY_CONSENT_WARNING_DAYS = 30;
@@ -44,6 +64,8 @@ export interface PluggySyncItemResult {
   error?: string;
   consentExpiresAt: string | null;
   warningSent: boolean;
+  /** v1.34.0: true quando o backfill criou o lançamento de abertura. */
+  openingCreated?: boolean;
 }
 
 export interface PluggySyncSummary {
@@ -66,6 +88,43 @@ export interface PluggySyncDeps {
   now?: Date;
   /** Manual: sincronizar só os itens deste usuário. */
   userIdFilter?: string;
+  /** v1.34.0: true = backfill de 12 meses + lançamento de abertura. */
+  backfill?: boolean;
+}
+
+// --- Datas (v1.34.0) ----------------------------------------------------------
+
+function isoDate(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function addDaysIso(dateIso: string, days: number): string {
+  const d = new Date(`${dateIso}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return isoDate(d);
+}
+
+function addMonthsIso(dateIso: string, months: number): string {
+  const d = new Date(`${dateIso}T00:00:00.000Z`);
+  const total = d.getUTCFullYear() * 12 + d.getUTCMonth() + months;
+  const year = Math.floor(total / 12);
+  const month = ((total % 12) + 12) % 12;
+  return isoDate(new Date(Date.UTC(year, month, d.getUTCDate())));
+}
+
+/** Início da janela do backfill: hoje − 12 meses ("2026-12-11" -> "2025-12-11"). */
+export function backfillFromDate(now: Date): string {
+  return addMonthsIso(isoDate(now), -PLUGGY_BACKFILL_MONTHS);
+}
+
+/**
+ * Início da janela do sync normal: hoje − 30 dias, nunca antes do
+ * corte PLUGGY_SYNC_FROM (nada anterior a 11/12/2026 pelo sync
+ * normal — o backfill é o único caminho para trás).
+ */
+export function syncWindowFromDate(now: Date): string {
+  const windowFrom = addDaysIso(isoDate(now), -PLUGGY_SYNC_WINDOW_DAYS);
+  return windowFrom > PLUGGY_SYNC_FROM ? windowFrom : PLUGGY_SYNC_FROM;
 }
 
 interface PluggyItemRow {
@@ -282,16 +341,18 @@ function toISODate(value: Date | string | null | undefined): string | null {
 
 /**
  * Mapeia uma transação da Pluggy para a linha de `transactions`.
- * Devolve null quando a transação deve ser ignorada: data anterior a
- * PLUGGY_SYNC_FROM ou valor zero. O tipo vem do campo `type` (DEBIT →
- * despesa, CREDIT → receita); sem ele, vale o sinal do valor. O valor
- * é sempre positivo (o `amount > 0` da tabela é check).
+ * Devolve null quando a transação deve ser ignorada: data anterior ao
+ * corte `from` (padrão PLUGGY_SYNC_FROM; no backfill, 12 meses atrás)
+ * ou valor zero. O tipo vem do campo `type` (DEBIT → despesa, CREDIT
+ * → receita); sem ele, vale o sinal do valor. O valor é sempre
+ * positivo (o `amount > 0` da tabela é check).
  */
 export function mapPluggyTransaction(
-  tx: Pick<Transaction, "id" | "date" | "description" | "type" | "amount" | "category">
+  tx: Pick<Transaction, "id" | "date" | "description" | "type" | "amount" | "category">,
+  from: string = PLUGGY_SYNC_FROM
 ): MappedPluggyTransaction | null {
   const date = toISODate(tx.date);
-  if (!date || date < PLUGGY_SYNC_FROM) return null;
+  if (!date || date < from) return null;
   const rawAmount = Number(tx.amount);
   if (!Number.isFinite(rawAmount) || rawAmount === 0) return null;
   const type: "receita" | "despesa" =
@@ -415,13 +476,131 @@ async function auditSync(
   }
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Insere os lançamentos mapeados em lotes com concorrência limitada
+ * (v1.34.0): um ano de extrato pode ter milhares de transações e a
+ * rota serverless tem limite de 60s. Cada lote roda em paralelo e o
+ * próximo só começa quando o anterior termina, então no máximo
+ * PLUGGY_INSERT_CONCURRENCY inserções estão em voo ao mesmo tempo.
+ * O callback recebe cada lançamento gravado (ou já existente) para
+ * contagem e soma. Se algum insert falhar, os demais do lote ainda
+ * são contabilizados e o erro é lançado depois — o item fica em erro
+ * e a abertura não é criada.
+ */
+async function insertMappedTransactions(
+  db: SupabaseClient,
+  item: PluggyItemRow,
+  mapped: MappedPluggyTransaction[],
+  onStored: (m: MappedPluggyTransaction, inserted: boolean) => void
+): Promise<void> {
+  for (let i = 0; i < mapped.length; i += PLUGGY_INSERT_CONCURRENCY) {
+    const batch = mapped.slice(i, i + PLUGGY_INSERT_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map(async (m) => {
+        const { data, error } = await db.rpc("insert_pluggy_transaction", {
+          p_item_id: item.id,
+          p_type: m.type,
+          p_description: m.description,
+          p_amount: m.amount,
+          p_category: m.category,
+          p_date: m.date,
+          p_external_id: m.externalId,
+        });
+        if (error) {
+          throw new Error(`Falha ao gravar lançamento importado: ${error.message}`);
+        }
+        return { mapped: m, inserted: data === true };
+      })
+    );
+    const errors: unknown[] = [];
+    for (const s of settled) {
+      if (s.status === "fulfilled") onStored(s.value.mapped, s.value.inserted);
+      else errors.push(s.reason);
+    }
+    if (errors.length > 0) throw errors[0];
+  }
+}
+
+interface SyncOneItemOpts {
+  /** dateFrom passado ao fetchAllTransactions (v2). */
+  dateFrom: string;
+  /** Corte em código do mapPluggyTransaction. */
+  cutoff: string;
+  /** true = backfill de 12 meses + lançamento de abertura. */
+  backfill: boolean;
+}
+
+/**
+ * Lançamento de abertura (v1.34.0): para o saldo do app — soma dos
+ * lançamentos — bater com o saldo da conta corrente no banco, HOJE.
+ *
+ * abertura = saldo da conta corrente (BANK) agora
+ *          − soma dos lançamentos importados com data <= hoje
+ * (todas as contas; pagamentos de fatura fora, porque são pulados
+ * antes de inserir). Receita se > 0, despesa com o módulo se < 0;
+ * se for 0, não cria nada. Data: dia anterior à janela do backfill.
+ * external_id estável ('opening-balance-<item_id>'): o dedupe
+ * existente impede duplicar numa reexecução — se já existir, não
+ * recalcula nem toca nela (o insert devolve false).
+ *
+ * Consequência honesta: o saldo do app passa a ser a posição líquida
+ * (conta corrente − parcelas do cartão a vencer). Hoje ele bate com
+ * o banco; conforme as parcelas futuras vencem, ele fica abaixo do
+ * saldo da conta corrente pelo valor das parcelas a vencer — que é o
+ * modelo do app desde os parcelamentos manuais. O saldo do banco
+ * continua visível separado na Conta e no bot.
+ *
+ * Nota sobre a auditoria: a spec pedia opening_created na linha do
+ * log_pluggy_sync, mas a assinatura dessa função é fixa na migração
+ * 0016 e não há migração nova nesta versão — o flag vai na resposta
+ * da sincronização (PluggySyncItemResult.openingCreated) e na
+ * mensagem da Conta, não na linha de auditoria.
+ *
+ * Devolve true quando criou a abertura (false quando já existia, era
+ * zero ou não há conta corrente). Lança quando a gravação falha — o
+ * item fica em erro e o backfill pode ser refeito com segurança.
+ */
+async function createOpeningBalance(
+  db: SupabaseClient,
+  item: PluggyItemRow,
+  input: {
+    bankBalance: number;
+    hasBankAccount: boolean;
+    importedSumToToday: number;
+    backfillFrom: string;
+  }
+): Promise<boolean> {
+  if (!input.hasBankAccount) return false;
+  const opening = round2(input.bankBalance - input.importedSumToToday);
+  if (opening === 0) return false;
+  const { data: inserted, error } = await db.rpc("insert_pluggy_transaction", {
+    p_item_id: item.id,
+    p_type: opening > 0 ? "receita" : "despesa",
+    p_description: PLUGGY_OPENING_DESCRIPTION,
+    p_amount: Math.abs(opening),
+    p_category: opening > 0 ? "Outros" : "Diversos",
+    p_date: addDaysIso(input.backfillFrom, -1),
+    p_external_id: `opening-balance-${item.item_id}`,
+  });
+  if (error) {
+    throw new Error(`Falha ao gravar saldo inicial: ${error.message}`);
+  }
+  return inserted === true;
+}
+
 async function syncOneItem(
   db: SupabaseClient,
   pluggy: PluggyClient,
   item: PluggyItemRow,
   now: Date,
-  telegramToken: string
+  telegramToken: string,
+  opts: SyncOneItemOpts
 ): Promise<PluggySyncItemResult> {
+  const todayIso = isoDate(now);
   const result: PluggySyncItemResult = {
     itemId: item.id,
     pluggyItemId: item.item_id,
@@ -433,7 +612,14 @@ async function syncOneItem(
     status: "ok",
     consentExpiresAt: item.consent_expires_at ?? null,
     warningSent: false,
+    openingCreated: false,
   };
+  // v1.34.0, só para o backfill: saldo da conta corrente (BANK) e soma
+  // com sinal dos lançamentos importados com data <= hoje — a abertura
+  // é a diferença entre os dois (ver createOpeningBalance abaixo).
+  let bankBalance = 0;
+  let hasBankAccount = false;
+  let importedSumToToday = 0;
   try {
     const fetched = await pluggy.fetchItem(item.item_id);
     if (fetched.consentExpiresAt) {
@@ -459,38 +645,70 @@ async function syncOneItem(
         throw new Error(`Falha ao gravar conta da Pluggy: ${accError.message}`);
       }
       result.accounts += 1;
+      if (account.type === "BANK") {
+        hasBankAccount = true;
+        bankBalance = round2(bankBalance + Number(account.balance ?? 0));
+      }
       // Endpoint v2 (cursor): o GET /transactions legado devolve 410 Gone
       // para aplicações criadas a partir de 02/06/2026 — a nossa é de
-      // 11/12/2026. dateFrom é >= (não >), então pedir o corte direto;
-      // o filtro em código por >= PLUGGY_SYNC_FROM fica como rede de
-      // segurança (mapPluggyTransaction já descarta o resto).
+      // 11/12/2026. dateFrom é >= (não >); no sync normal a janela é
+      // móvel (hoje − 30 dias, nunca antes de PLUGGY_SYNC_FROM) e no
+      // backfill é hoje − 12 meses; o filtro em código por >= cutoff
+      // fica como rede de segurança (mapPluggyTransaction já descarta
+      // o resto).
       const transactions = await pluggy.fetchAllTransactions(account.id, {
-        dateFrom: PLUGGY_SYNC_FROM,
+        dateFrom: opts.dateFrom,
       });
+      const toInsert: MappedPluggyTransaction[] = [];
       for (const tx of transactions ?? []) {
-        const mapped = mapPluggyTransaction(tx);
+        const mapped = mapPluggyTransaction(tx, opts.cutoff);
         if (!mapped) {
           result.skipped += 1;
           continue;
         }
-        const { data: inserted, error: insError } = await db.rpc(
-          "insert_pluggy_transaction",
-          {
-            p_item_id: item.id,
-            p_type: mapped.type,
-            p_description: mapped.description,
-            p_amount: mapped.amount,
-            p_category: mapped.category,
-            p_date: mapped.date,
-            p_external_id: mapped.externalId,
-          }
-        );
-        if (insError) {
-          throw new Error(`Falha ao gravar lançamento importado: ${insError.message}`);
+        // v1.34.0: o pagamento da fatura quita parcelas já contadas
+        // como despesa — importá-lo contaria o mesmo dinheiro duas
+        // vezes (saldo, despesas do mês e projeção; a projeção já o
+        // exclui desde a v1.33.2). Pular com a mesma regra, contar
+        // como skipped, nunca inserir. Limitação (mesma da v1.33.2):
+        // se o banco descrever o pagamento de outra forma, ele será
+        // importado — direção conservadora. Vale para o backfill E
+        // para o sync diário/manual normais.
+        if (
+          isPluggyBillPayment({
+            type: mapped.type,
+            amount: mapped.amount,
+            date: mapped.date,
+            description: mapped.description,
+            source: "pluggy",
+          })
+        ) {
+          result.skipped += 1;
+          continue;
         }
+        toInsert.push(mapped);
+      }
+      await insertMappedTransactions(db, item, toInsert, (m, inserted) => {
         if (inserted) result.imported += 1;
         else result.existing += 1;
-      }
+        if (m.date <= todayIso) {
+          importedSumToToday = round2(
+            importedSumToToday + (m.type === "receita" ? m.amount : -m.amount)
+          );
+        }
+      });
+    }
+    // v1.34.0: lançamento de abertura, só após backfill COMPLETO e sem
+    // erro — se este trecho lançar, o item fica em erro (catch abaixo)
+    // e last_synced_at não avança (mark_pluggy_item_synced só roda
+    // depois daqui).
+    if (opts.backfill) {
+      result.openingCreated = await createOpeningBalance(db, item, {
+        bankBalance,
+        hasBankAccount,
+        importedSumToToday,
+        backfillFrom: opts.dateFrom,
+      });
     }
     const { error: markError } = await db.rpc("mark_pluggy_item_synced", {
       p_item_id: item.id,
@@ -565,6 +783,9 @@ export function pluggySyncResponse(result: PluggySyncSummary): {
  * Sincroniza todos os itens ativos (cron) ou só os de um usuário
  * (manual, via userIdFilter). Um item com erro não quebra os demais.
  * Falha fechada sem as credenciais Pluggy — antes de qualquer chamada.
+ * Com backfill: true, a janela é hoje − 12 meses e cada item ganha o
+ * lançamento de abertura (v1.34.0); sem ele, a janela é móvel
+ * (hoje − 30 dias, nunca antes de PLUGGY_SYNC_FROM).
  */
 export async function runPluggySync(deps: PluggySyncDeps): Promise<PluggySyncSummary> {
   const { clientId, clientSecret } = pluggyCredentials();
@@ -574,6 +795,9 @@ export async function runPluggySync(deps: PluggySyncDeps): Promise<PluggySyncSum
   const pluggy = createClient(clientId, clientSecret);
   const now = deps.now ?? new Date();
   const telegramToken = deps.telegramBotToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
+  const backfill = deps.backfill === true;
+  const dateFrom = backfill ? backfillFromDate(now) : syncWindowFromDate(now);
+  const cutoff = backfill ? dateFrom : PLUGGY_SYNC_FROM;
 
   const { data, error } = await deps.db.rpc("get_active_pluggy_items");
   if (error) {
@@ -593,7 +817,11 @@ export async function runPluggySync(deps: PluggySyncDeps): Promise<PluggySyncSum
     warnings: 0,
   };
   for (const item of targets) {
-    const result = await syncOneItem(deps.db, pluggy, item, now, telegramToken);
+    const result = await syncOneItem(deps.db, pluggy, item, now, telegramToken, {
+      dateFrom,
+      cutoff,
+      backfill,
+    });
     summary.items.push(result);
     summary.imported += result.imported;
     summary.existing += result.existing;

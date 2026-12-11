@@ -71,6 +71,7 @@ const { email, household, members, canWrite, load, newPassword, setNewPassword, 
   const [pluggyMsg, setPluggyMsg] = useState("");
   const [pluggyLoading, setPluggyLoading] = useState(false);
   const [pluggySyncing, setPluggySyncing] = useState(false);
+  const [pluggyBackfilling, setPluggyBackfilling] = useState(false);
   const [connectToken, setConnectToken] = useState<string | null>(null);
   const [widgetOpen, setWidgetOpen] = useState(false);
 
@@ -115,6 +116,40 @@ const { email, household, members, canWrite, load, newPassword, setNewPassword, 
       );
     } finally {
       setPluggySyncing(false);
+    }
+  }
+
+  /** Backfill da Pluggy (v1.34.0): importa os últimos 12 meses e, ao
+   * final, cria o saldo inicial para o saldo do app bater com o da
+   * conta corrente. O pagamento da fatura não é importado (quita as
+   * parcelas já contadas). Reexecutar é seguro: o dedupe marca os já
+   * importados como existentes e a abertura não é recriada. */
+  async function backfillPluggy() {
+    setPluggyMsg("");
+    setPluggyBackfilling(true);
+    try {
+      const { status, json } = await pluggyFetch("/api/pluggy/backfill", "POST", {});
+      await loadPluggyItems();
+      await loadPluggyAccounts();
+      await load();
+      if (status !== 200) {
+        setPluggyMsg(typeof json.error === "string" ? json.error : "Não consegui importar o histórico do banco agora.");
+        return;
+      }
+      const imported = typeof json.imported === "number" ? json.imported : 0;
+      const existing = typeof json.existing === "number" ? json.existing : 0;
+      const accounts = typeof json.accounts === "number" ? json.accounts : 0;
+      const openingCreated =
+        Array.isArray(json.items) &&
+        (json.items as { openingCreated?: boolean }[]).some((i) => i.openingCreated === true);
+      setPluggyMsg(
+        `Histórico importado: ${imported} lançamento(s) novo(s) dos últimos 12 meses (${existing} já existiam, ${accounts} conta(s) atualizada(s)).` +
+          (openingCreated
+            ? " Saldo inicial criado — o saldo do app agora bate com o da conta corrente."
+            : "")
+      );
+    } finally {
+      setPluggyBackfilling(false);
     }
   }
 
@@ -265,7 +300,18 @@ const { email, household, members, canWrite, load, newPassword, setNewPassword, 
         {pluggySyncing ? "Sincronizando…" : "Sincronizar agora"}
       </button>
     )}
+    {pluggyItems.length > 0 && (
+      <button className="btn-ic" onClick={() => void backfillPluggy()} disabled={pluggyBackfilling}>
+        {pluggyBackfilling ? "Importando…" : "Importar últimos 12 meses"}
+      </button>
+    )}
   </div>
+  <p className="muted" style={{ marginTop: 8 }}>
+    “Importar últimos 12 meses” traz o histórico do banco e cria o saldo
+    inicial, para o saldo e as despesas do app baterem com o banco. O
+    pagamento da fatura do cartão não é importado — ele quita as parcelas
+    já contadas. Pode rodar de novo sem duplicar nada.
+  </p>
   {pluggyMsg && <p>{pluggyMsg}</p>}
   {pluggyItems.length > 0 && (
     <div style={{ marginTop: 12 }}>
