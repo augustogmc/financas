@@ -283,6 +283,15 @@ async function backendGoalProgress(jwt: string): Promise<MonthTotals["goalProgre
   return (await res.json()) as MonthTotals["goalProgress"];
 }
 
+/** v1.33.2: GET /api/pluggy/balances — saldos do banco para o bot. */
+async function backendPluggyBalances(jwt: string): Promise<MonthTotals["pluggyBalances"]> {
+  const res = await fetch(`${BACKEND_URL}/api/pluggy/balances`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) throw new Error(`GET /api/pluggy/balances falhou (${res.status}).`);
+  return (await res.json()) as MonthTotals["pluggyBalances"];
+}
+
 /** Relatório mensal (v1.23.0): GET /api/monthly-report devolve o `result` do getMonthlyReport. */
 async function backendMonthlyReport(jwt: string, month: string): Promise<MonthTotals["monthlyReport"]> {
   const res = await fetch(`${BACKEND_URL}/api/monthly-report?month=${month}`, {
@@ -363,6 +372,13 @@ async function handleMonthQuery(chatId: number, query: MonthQuery): Promise<void
       const { csv, count } = await backendExportCsv(jwt, exportMonth);
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: exportMonth, count } };
       await bot.sendDocument(chatId, Buffer.from(csv, "utf-8"), { caption: formatQueryAnswer(query, exportMonth, totals) }, { filename: csvFileName(exportMonth), contentType: "text/csv" });
+      return;
+    }
+    // v1.33.2: saldos do banco usam o /api/pluggy/balances (não o getMonthData).
+    if (query.kind === "pluggy_balances") {
+      const pluggyBalances = await backendPluggyBalances(jwt);
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], pluggyBalances };
+      await bot.sendMessage(chatId, formatQueryAnswer(query, month, totals));
       return;
     }
     // v1.25.0: exportação completa da conta usa o /api/account/export.

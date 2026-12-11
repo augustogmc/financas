@@ -82,6 +82,7 @@ import { runFixedBillReminders } from "./fixedBillReminders.js";
 import {
   computeProjection,
   normalizeName,
+  selectFutureInstallments,
   variableAverage,
   type ProjectionInput,
 } from "../../../telegram-bot/src/projection.js";
@@ -120,7 +121,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.33.1";
+export const BACKEND_VERSION = "1.33.2";
 
 export class HttpError extends Error {
   status: number;
@@ -523,20 +524,23 @@ export const getMonthData: Handler = async (auth, body) => {
  * e simulatePurchase (v1.18.0): saldo atual só até hoje (lição da
  * v1.17.0 — nunca somar transações futuras, porque as parcelas
  * futuras já existem como transações e são subtraídas explicitamente
- * por futureInstallmentsTotal; somá-las aqui contaria duas vezes). */
+ * por futureInstallmentsTotal; somá-las aqui contaria duas vezes).
+ * v1.33.2: as parcelas futuras importadas do banco (source 'pluggy',
+ * sem installment_plan_id) também entram em futureInstallments —
+ * exceto o pagamento da fatura (ver selectFutureInstallments). */
 async function loadProjectionInput(auth: Authed): Promise<{ input: ProjectionInput; today: string; month: string }> {
   const { db, household } = auth;
   const hid = household.id;
   const today = todayBrasilia();
   const month = today.slice(0, 7);
   const [tx, prof, fb] = await Promise.all([
-    db.from("transactions").select("type,amount,date,description,installment_plan_id").eq("household_id", hid),
+    db.from("transactions").select("type,amount,date,description,installment_plan_id,source").eq("household_id", hid),
     db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
     db.from("fixed_bills").select("name,amount,is_active").eq("household_id", hid),
   ]);
   const err = tx.error ?? fb.error;
   if (err) throw new Error(err.message);
-  const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null }[];
+  const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null; source: string | null }[];
   // Saldo atual = só até hoje.
   const currentBalance = rows
     .filter((t) => t.date <= today)
@@ -548,9 +552,7 @@ async function loadProjectionInput(auth: Authed): Promise<{ input: ProjectionInp
   const fixedBillNames = new Set(bills.map((b) => normalizeName(b.name)));
   const fixedBillsMonthly = bills.filter((b) => b.is_active).reduce((s, b) => s + Number(b.amount), 0);
   const { average, monthsWithHistory } = variableAverage(rows, fixedBillNames, month);
-  const futureInstallments = rows
-    .filter((t) => t.installment_plan_id !== null && t.installment_plan_id !== undefined && t.date > today)
-    .map((t) => ({ date: t.date, amount: Number(t.amount) }));
+  const futureInstallments = selectFutureInstallments(rows, today);
   const monthlyIncome = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
   return {
     input: { currentBalance, monthlyIncome, fixedBillsMonthly, variableMonthlyAverage: average, monthsWithHistory, futureInstallments },
@@ -2430,6 +2432,43 @@ export const listPluggyAccounts: Handler = async (auth) => {
     .order("name", { ascending: true });
   if (error) throw httpError(400, "Não consegui listar as contas do banco.");
   return { entityType: "pluggy_item", entityId: null, result: { accounts: data ?? [] } };
+};
+
+/**
+ * GET /api/pluggy/balances — saldos do banco para o bot (v1.33.2):
+ * contas sincronizadas + vencimento da autorização do item ativo.
+ * Leitura determinística, sem IA. Só o dono do item vê as próprias
+ * contas (filtro por user_id, mesmo da listPluggyAccounts).
+ */
+export const getPluggyBalances: Handler = async (auth) => {
+  const [acc, items] = await Promise.all([
+    auth.db
+      .from("pluggy_accounts")
+      .select("id,item_id,account_id,name,type,subtype,balance,currency,updated_at")
+      .eq("user_id", auth.userId)
+      .order("name", { ascending: true }),
+    auth.db
+      .from("pluggy_items")
+      .select("item_id,institution_name,status,consent_expires_at")
+      .eq("user_id", auth.userId)
+      .eq("status", "active")
+      .order("created_at", { ascending: false })
+      .limit(1),
+  ]);
+  if (acc.error) throw httpError(400, "Não consegui listar as contas do banco.");
+  if (items.error) throw httpError(400, "Não consegui listar as conexões com o banco.");
+  const item = (items.data ?? [])[0] as
+    | { item_id: string; institution_name: string | null; status: string; consent_expires_at: string | null }
+    | undefined;
+  return {
+    entityType: "pluggy_item",
+    entityId: null,
+    result: {
+      accounts: acc.data ?? [],
+      consentExpiresAt: item?.consent_expires_at ?? null,
+      institutionName: item?.institution_name ?? null,
+    },
+  };
 };
 
 export const deletePluggyItemSchema = z.object({

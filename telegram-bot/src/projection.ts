@@ -16,6 +16,8 @@ export interface ProjectionTx {
   date: string;
   description: string;
   installment_plan_id?: string | null;
+  /** Origem do lançamento ('manual' | 'pluggy'); v1.33.2. */
+  source?: string | null;
 }
 
 export interface FutureInstallment {
@@ -88,6 +90,46 @@ export function previousMonths(currentMonth: string, count: number): string[] {
 /** Despesa que é parcela de um plano (installment_plan_id não nulo). */
 export function isInstallmentExpense(tx: ProjectionTx): boolean {
   return tx.type === "despesa" && tx.installment_plan_id !== null && tx.installment_plan_id !== undefined;
+}
+
+/**
+ * Pagamento de fatura do cartão importado do banco (v1.33.2): a
+ * descrição indica pagamento de fatura ("pagamento"/"pagto"/"pgto"
+ * junto de "fatura"). Quita parcelas já contadas em
+ * futureInstallments — por isso fica FORA da seleção. Limitação: se
+ * o banco descrever o pagamento de outra forma (sem "fatura" ou sem
+ * "pagamento"/"pagto"/"pgto"), ele será contado como parcela futura e
+ * a projeção fica conservadora (pessimista) — direção segura para um
+ * "posso comprar?".
+ */
+export function isPluggyBillPayment(tx: ProjectionTx): boolean {
+  if (tx.type !== "despesa" || tx.source !== "pluggy") return false;
+  const n = normalizeName(tx.description);
+  return (
+    n.includes("fatura") &&
+    (n.includes("pagamento") || n.includes("pagto") || n.includes("pgto"))
+  );
+}
+
+/**
+ * Parcelas futuras (v1.17.0 + v1.33.2): despesa com data futura que é
+ * parcela de parcelamento manual (installment_plan_id) OU parcela
+ * importada do banco (source 'pluggy'). O pagamento da fatura fica
+ * fora (isPluggyBillPayment) para não contar duas vezes. O saldo
+ * atual e a média variável não usam esta seleção.
+ */
+export function selectFutureInstallments(
+  transactions: ProjectionTx[],
+  todayIso: string
+): FutureInstallment[] {
+  return transactions
+    .filter(
+      (t) =>
+        t.date > todayIso &&
+        (isInstallmentExpense(t) ||
+          (t.type === "despesa" && t.source === "pluggy" && !isPluggyBillPayment(t)))
+    )
+    .map((t) => ({ date: t.date, amount: Number(t.amount) }));
 }
 
 /**

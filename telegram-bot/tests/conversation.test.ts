@@ -14,11 +14,13 @@ import {
   detectSplitRequest,
   exportCsvCaption,
   formatQueryAnswer,
+  formatShortDate,
   greetingText,
   humanFallbackText,
   missingValueText,
   monthNamePt,
   normalizeText,
+  pluggyAccountLabel,
   smallTalkText,
   splitRequestText,
   type MonthTotals,
@@ -710,4 +712,64 @@ test("exportação CSV: legenda com a contagem (v1.24.0)", () => {
     formatQueryAnswer({ kind: "export_csv", month: null }, "2026-12", TOTALS, "2026-12-09"),
     /Não consegui exportar o CSV/
   );
+});
+
+// --- Saldos do banco (v1.33.2) ----------------------------------------------
+
+test("saldos do banco viram consulta própria, sem roubar o saldo do app", () => {
+  assert.deepEqual(detectQuery("qual o saldo do meu banco?"), { kind: "pluggy_balances" });
+  assert.deepEqual(detectQuery("saldo da conta corrente?"), { kind: "pluggy_balances" });
+  assert.deepEqual(detectQuery("quanto tenho no nubank?"), { kind: "pluggy_balances" });
+  assert.deepEqual(detectQuery("qual o saldo do meu cartão?"), { kind: "pluggy_balances" });
+  // Saldo do app não muda.
+  assert.deepEqual(detectQuery("qual meu saldo?"), { kind: "month_balance" });
+  assert.deepEqual(detectQuery("quanto tenho?"), { kind: "month_balance" });
+  assert.deepEqual(detectQuery("qual o saldo da conta?"), { kind: "month_balance" });
+  // Pergunta de gasto no cartão continua sendo pergunta de gasto (a
+  // categoria "Dívidas e financiamentos" tem "cartão" como apelido),
+  // nunca saldos do banco.
+  assert.deepEqual(detectQuery("quanto gastei no cartão esse mês?"), { kind: "category_spent", category: "Dívidas e financiamentos" });
+});
+
+test("resposta dos saldos do banco com contas, vencimento e o aviso do saldo do app", () => {
+  const totals: MonthTotals = {
+    ...TOTALS,
+    pluggyBalances: {
+      accounts: [
+        { name: "Nu Pagamentos S.A.", type: "BANK", subtype: "CHECKING_ACCOUNT", balance: 249.14, updated_at: "2026-12-11T19:00:00.000Z" },
+        { name: "platinum", type: "CREDIT", subtype: "CREDIT_CARD", balance: 3936.77, updated_at: "2026-12-11T19:00:00.000Z" },
+      ],
+      consentExpiresAt: "2027-12-11",
+      institutionName: "MeuPluggy",
+    },
+  };
+  const answer = formatQueryAnswer({ kind: "pluggy_balances" }, "2026-12", totals, "2026-12-11");
+  assert.ok(answer.includes("Nu Pagamentos S.A. — Conta corrente: "));
+  assert.ok(answer.includes(formatBRL(249.14)));
+  assert.ok(answer.includes("platinum — Cartão de crédito: "));
+  assert.ok(answer.includes(formatBRL(3936.77)));
+  assert.match(answer, /atualizado em 11\/12\/2026/);
+  assert.match(answer, /válida até 11\/12\/2027/);
+  assert.match(answer, /saldo do app/);
+  assert.match(answer, /qual meu saldo\?/);
+});
+
+test("resposta dos saldos do banco sem banco conectado", () => {
+  const totals: MonthTotals = {
+    ...TOTALS,
+    pluggyBalances: { accounts: [], consentExpiresAt: null, institutionName: null },
+  };
+  const answer = formatQueryAnswer({ kind: "pluggy_balances" }, "2026-12", totals, "2026-12-11");
+  assert.match(answer, /ainda não tem nenhum banco conectado/);
+  assert.match(answer, /aba Conta/);
+});
+
+test("rótulo da conta e data curta (v1.33.2)", () => {
+  assert.equal(pluggyAccountLabel({ type: "BANK", subtype: "CHECKING_ACCOUNT" }), "Conta corrente");
+  assert.equal(pluggyAccountLabel({ type: "CREDIT", subtype: "CREDIT_CARD" }), "Cartão de crédito");
+  assert.equal(pluggyAccountLabel({ type: "BANK", subtype: "SAVINGS_ACCOUNT" }), "Poupança");
+  assert.equal(pluggyAccountLabel({ type: "CREDIT", subtype: null }), "Crédito");
+  assert.equal(pluggyAccountLabel({ type: "BANK", subtype: null }), "Conta");
+  assert.equal(formatShortDate("2026-12-11T19:00:00.000Z"), "11/12/2026");
+  assert.equal(formatShortDate("2027-12-11"), "11/12/2027");
 });

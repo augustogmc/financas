@@ -112,6 +112,7 @@ export type MonthQuery =
   | { kind: "monthly_report"; month: string | null }
   | { kind: "export_csv"; month: string | null }
   | { kind: "export_account" }
+  | { kind: "pluggy_balances" }
   | { kind: "category_spent"; category: string };
 
 /** Nome da meta citada depois do gatilho ("para a meta viagem teste"
@@ -419,6 +420,11 @@ export function detectQuery(text: string): MonthQuery | null {
   const exportCsv = detectExportCsv(text);
   if (exportCsv) return exportCsv;
 
+  // v1.33.2: saldos do banco — antes do guarda de dígitos/verbos e
+  // do month_balance, para "qual o saldo do meu banco?" não cair no
+  // saldo do app. "qual meu saldo?" não casa (sem banco/conta/cartão).
+  if (detectPluggyBalances(text)) return { kind: "pluggy_balances" };
+
   const n = normalizeText(text);
   if (!n || n.length > 120 || /\d/.test(n)) return null;
 
@@ -468,6 +474,53 @@ export interface MonthTotals {
   exportCsv?: { month: string; count: number };
   /** v1.25.0: exportação completa da conta (exportAccountData). */
   exportAccount?: { sections: string[] };
+  /** v1.33.2: saldos do banco (getPluggyBalances). */
+  pluggyBalances?: {
+    accounts: PluggyBalanceAccount[];
+    consentExpiresAt: string | null;
+    institutionName: string | null;
+  };
+}
+
+/** Uma conta sincronizada da Pluggy, como devolve getPluggyBalances. */
+export interface PluggyBalanceAccount {
+  name: string;
+  type: string;
+  subtype?: string | null;
+  balance: number;
+  /** ISO ("2026-12-11T...") ou "YYYY-MM-DD". */
+  updated_at: string;
+}
+
+/** Mesmo rótulo da aba Conta do app (pluggyAccountLabel): subtipo
+ * CHECKING_ACCOUNT → "Conta corrente", SAVINGS_ACCOUNT → "Poupança",
+ * CREDIT_CARD → "Cartão de crédito"; sem subtipo, CREDIT → "Crédito". */
+export function pluggyAccountLabel(a: Pick<PluggyBalanceAccount, "type" | "subtype">): string {
+  if (a.subtype === "CHECKING_ACCOUNT") return "Conta corrente";
+  if (a.subtype === "SAVINGS_ACCOUNT") return "Poupança";
+  if (a.subtype === "CREDIT_CARD") return "Cartão de crédito";
+  return a.type === "CREDIT" ? "Crédito" : "Conta";
+}
+
+/** "2026-12-11T14:00:00Z" ou "2026-12-11" -> "11/12/2026". */
+export function formatShortDate(value: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : value;
+}
+
+/**
+ * v1.33.2: saldos do banco (Pluggy) — mensagem com "saldo" ou
+ * "quanto tenho" + "banco"/"nubank"/"conta corrente"/"cartão".
+ * NÃO rouba o "qual meu saldo?" (saldo do app): sem "banco"/"conta
+ * corrente"/"cartão"/"nubank", cai no month_balance. Também não
+ * rouba "quanto gastei no cartão esse mês?" (sem "saldo"/"quanto
+ * tenho", cai nas perguntas do mês).
+ */
+export function detectPluggyBalances(text: string): boolean {
+  const n = normalizeText(text);
+  if (!n) return false;
+  if (!/(saldo|quanto tenho)/.test(n)) return false;
+  return /(banco|nubank|conta corrente|cartao)/.test(n);
 }
 
 const MONTH_NAMES = [
@@ -607,6 +660,20 @@ export function formatQueryAnswer(query: MonthQuery, month: string, totals: Mont
     }
     case "export_account": {
       return accountExportCaption();
+    }
+    case "pluggy_balances": {
+      const b = totals.pluggyBalances;
+      if (!b || b.accounts.length === 0) {
+        return "Você ainda não tem nenhum banco conectado. Conecte na aba Conta do app (Conectar banco) que eu mostro os saldos por aqui.";
+      }
+      const lines = b.accounts.map(
+        (a) =>
+          `${a.name} — ${pluggyAccountLabel(a)}: ${formatBRL(a.balance)} (atualizado em ${formatShortDate(a.updated_at)})`
+      );
+      const expiry = b.consentExpiresAt
+        ? `\nAutorização do banco válida até ${formatShortDate(b.consentExpiresAt)}.`
+        : "";
+      return `Saldos do banco (atualizados 1× por dia):\n${lines.join("\n")}${expiry}\nEstes são os saldos do banco — o saldo do app (soma dos seus lançamentos) é outra coisa: pergunte "qual meu saldo?".`;
     }
   }
 }

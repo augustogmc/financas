@@ -250,6 +250,7 @@ import {
   getOnboardingContext,
   getOnboardingProgress,
   getOnboardingState,
+  getPluggyBalances,
   getProjection,
   getRecurrences,
   importTransactions,
@@ -1198,6 +1199,13 @@ async function handleMonthQuery(cfg: BotConfig, auth: Authed, chatId: number, qu
       const ex = result as { month: string; filename: string; count: number; csv: string };
       const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], exportCsv: { month: ex.month, count: ex.count } };
       await sendDocument(cfg, chatId, ex.filename, ex.csv, formatQueryAnswer(query, ex.month, totals));
+      return;
+    }
+    // v1.33.2: saldos do banco usam o getPluggyBalances (não o getMonthData).
+    if (query.kind === "pluggy_balances") {
+      const { result } = await getPluggyBalances(auth, {}, {});
+      const totals: MonthTotals = { totalReceitas: 0, totalDespesas: 0, byCategory: [], pluggyBalances: result as MonthTotals["pluggyBalances"] };
+      await sendMessage(cfg, chatId, formatQueryAnswer(query, month, totals));
       return;
     }
     // v1.25.0: exportação completa da conta usa o exportAccountData

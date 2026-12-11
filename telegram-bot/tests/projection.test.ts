@@ -7,7 +7,9 @@ import {
   futureInstallmentsTotal,
   isFixedBillPayment,
   isInstallmentExpense,
+  isPluggyBillPayment,
   previousMonths,
+  selectFutureInstallments,
   variableAverage,
   type ProjectionTx,
 } from "../src/projection.js";
@@ -163,4 +165,65 @@ test("meses anteriores atravessam o ano", () => {
   assert.deepEqual(previousMonths("2027-01", 3), ["2026-12", "2026-11", "2026-10"]);
   assert.equal(addMonthsToKey("2026-12", 2), "2027-02");
   assert.equal(addMonthsToKey("2026-12", -1), "2026-11");
+});
+
+// --- Parcelas futuras importadas do banco (v1.33.2) --------------------------
+
+test("isPluggyBillPayment: só pagamento de fatura do banco", () => {
+  const base = {
+    type: "despesa",
+    amount: 100,
+    date: "2027-01-10",
+    description: "",
+    installment_plan_id: null,
+    source: "pluggy",
+  };
+  assert.equal(isPluggyBillPayment({ ...base, description: "Pagamento de Fatura" }), true);
+  assert.equal(isPluggyBillPayment({ ...base, description: "PGTO FATURA NUBANK" }), true);
+  assert.equal(isPluggyBillPayment({ ...base, description: "pagto fatura cartao" }), true);
+  assert.equal(isPluggyBillPayment({ ...base, description: "Fatura" }), false);
+  assert.equal(isPluggyBillPayment({ ...base, description: "Pagamento de boleto" }), false);
+  assert.equal(isPluggyBillPayment({ ...base, description: "Pagamento de Fatura", source: "manual" }), false);
+  assert.equal(isPluggyBillPayment({ ...base, description: "Pagamento de Fatura", type: "receita" }), false);
+});
+
+test("selectFutureInstallments: futuras do banco entram; fatura e resto ficam fora", () => {
+  const rows = [
+    tx({ date: "2027-01-08", amount: 30, description: "Airbnb 3/12", source: "pluggy" }),
+    tx({ date: "2027-02-08", amount: 30, description: "Pagamento de Fatura", source: "pluggy" }),
+    tx({ date: "2027-01-10", amount: 100, description: "Geladeira", installment_plan_id: "plan-1" }),
+    tx({ date: "2026-12-01", amount: 50, description: "Compra passada", source: "pluggy" }),
+    tx({ date: "2027-03-08", amount: 40, description: "Reembolso", type: "receita", source: "pluggy" }),
+  ];
+  assert.deepEqual(selectFutureInstallments(rows, "2026-12-08"), [
+    { date: "2027-01-08", amount: 30 },
+    { date: "2027-01-10", amount: 100 },
+  ]);
+});
+
+test("projeção: parcelas futuras do banco reduzem o saldo projetado (v1.33.2)", () => {
+  // Mesmos números do teste (a): líquido mensal 4800 − 120 − 900 = 3780.
+  const future = selectFutureInstallments(
+    [
+      tx({ date: "2026-12-20", amount: 30, description: "Airbnb 2/12", source: "pluggy" }),
+      tx({ date: "2027-01-08", amount: 30, description: "Airbnb 3/12", source: "pluggy" }),
+      tx({ date: "2027-02-08", amount: 30, description: "Airbnb 4/12", source: "pluggy" }),
+    ],
+    "2026-12-08"
+  );
+  const r = computeProjection(
+    {
+      currentBalance: 1000,
+      monthlyIncome: 4800,
+      fixedBillsMonthly: 120,
+      variableMonthlyAverage: 900,
+      monthsWithHistory: 3,
+      futureInstallments: future,
+    },
+    "2026-12-08",
+    "2026-12"
+  );
+  assert.equal(r.futureInstallments12, 90);
+  // 12 meses: 1000 + 12×3780 − 90 = 46270
+  assert.equal(r.projected12, 46270);
 });
