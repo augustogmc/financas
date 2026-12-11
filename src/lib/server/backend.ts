@@ -121,7 +121,7 @@ import {
   type AiUsageRowLike,
 } from "../../../telegram-bot/src/accountExport.js";
 
-export const BACKEND_VERSION = "1.34.1";
+export const BACKEND_VERSION = "1.34.2";
 
 export class HttpError extends Error {
   status: number;
@@ -481,6 +481,48 @@ function entityIdFromArgs(args: Record<string, unknown>): string | null {
   return typeof args.id === "string" && UUID_RE.test(args.id) ? args.id : null;
 }
 
+/**
+ * v1.34.2: busca TODAS as linhas de uma consulta de transações, sem o teto
+ * de 1.000 do PostgREST.
+ *
+ * O PostgREST devolve no máximo 1.000 linhas quando a consulta não tem
+ * limite explícito: depois do backfill (1.257 linhas), o
+ * loadProjectionInput somava só 1.000 e o currentBalance saía
+ * R$ 44.637,65 em vez de R$ 249,14 (as 233 mais antigas, soma
+ * −R$ 44.388,51, ficavam fora) — e a projeção saía otimista demais no
+ * mesmo valor. O mesmo vale para qualquer select de transactions sem
+ * janela de datas (saldoAcumulado do getMonthData, exportação, dedupe
+ * da importação).
+ *
+ * O padrão é o do fetchAllTransactions do frontend (v1.34.1): páginas
+ * de 1.000 via .range() até página curta. A consulta é reconstruída a
+ * cada página (a factory), com ordem explícita por data — paginar sem
+ * ordem não garante que as páginas não se sobreponham nem faltem
+ * linhas. Em erro de página, joga (nada parcial é devolvido).
+ */
+export async function fetchAllBackendRows<T>(
+  buildQuery: () => {
+    range: (
+      from: number,
+      to: number
+    ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>;
+  },
+  opts?: { pageSize?: number }
+): Promise<T[]> {
+  const pageSize = opts?.pageSize ?? 1000;
+  const all: T[] = [];
+  let from = 0;
+  for (;;) {
+    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    if (error) throw new Error(error.message);
+    const page = data ?? [];
+    all.push(...page);
+    if (page.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+}
+
 // --- Operações (v1.4: escopo da CASA; escrita exige can_add) -------------
 export const getMonthData: Handler = async (auth, body) => {
   const { month } = monthDataSchema.parse(body ?? {});
@@ -488,16 +530,20 @@ export const getMonthData: Handler = async (auth, body) => {
   const { start, end } = monthRange(m);
   const { db, household } = auth;
   const hid = household.id;
-  const [tx, bd, gl, all, prof, fb] = await Promise.all([
+  const [tx, bd, gl, allRows, prof, fb] = await Promise.all([
     db.from("transactions").select("*").eq("household_id", hid).gte("date", start).lte("date", end).order("date", { ascending: false }),
     db.from("budgets").select("*").eq("household_id", hid).eq("month", m),
     db.from("goals").select("*").eq("household_id", hid).order("created_at"),
-    db.from("transactions").select("type,amount,date").eq("household_id", hid).lte("date", end),
+    // v1.34.2: sem janela inferior — paginado (o teto de 1.000 do PostgREST
+    // cortava o saldo acumulado depois do backfill).
+    fetchAllBackendRows<{ type: string; amount: number; date: string }>(() =>
+      db.from("transactions").select("type,amount,date").eq("household_id", hid).lte("date", end).order("date", { ascending: true })
+    ),
     // v1.15.0: renda mensal do usuário atuante + contas fixas não pagas no mês.
     db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
     db.from("fixed_bills").select("amount,last_paid_month").eq("household_id", hid).eq("is_active", true),
   ]);
-  const err = tx.error ?? bd.error ?? gl.error ?? all.error;
+  const err = tx.error ?? bd.error ?? gl.error;
   if (err) throw new Error(err.message);
   const monthlyIncome = (prof.data as { monthly_income: number | null } | null)?.monthly_income ?? null;
   const unpaidFixed = ((fb.data ?? []) as { amount: number; last_paid_month: string | null }[])
@@ -513,7 +559,7 @@ export const getMonthData: Handler = async (auth, body) => {
     spent: byCategory.get(b.category) ?? 0,
     over: (byCategory.get(b.category) ?? 0) > Number(b.monthly_limit),
   }));
-  const saldoAcumulado = ((all.data ?? []) as { type: string; amount: number }[]).reduce(
+  const saldoAcumulado = (allRows as { type: string; amount: number }[]).reduce(
     (s, t) => s + (t.type === "receita" ? Number(t.amount) : -Number(t.amount)),
     0
   );
@@ -549,14 +595,18 @@ async function loadProjectionInput(auth: Authed): Promise<{ input: ProjectionInp
   const hid = household.id;
   const today = todayBrasilia();
   const month = today.slice(0, 7);
-  const [tx, prof, fb] = await Promise.all([
-    db.from("transactions").select("type,amount,date,description,installment_plan_id,source").eq("household_id", hid),
+  const [rows, prof, fb] = await Promise.all([
+    // v1.34.2: sem janela de datas — paginado (o teto de 1.000 do PostgREST
+    // cortava as 233 linhas mais antigas e o currentBalance saía
+    // R$ 44.637,65 em vez de R$ 249,14 depois do backfill).
+    fetchAllBackendRows<{ type: string; amount: number; date: string; description: string; installment_plan_id: string | null; source: string | null }>(() =>
+      db.from("transactions").select("type,amount,date,description,installment_plan_id,source").eq("household_id", hid).order("date", { ascending: true })
+    ),
     db.from("profiles").select("monthly_income").eq("id", auth.userId).single(),
     db.from("fixed_bills").select("name,amount,is_active").eq("household_id", hid),
   ]);
-  const err = tx.error ?? fb.error;
+  const err = fb.error;
   if (err) throw new Error(err.message);
-  const rows = (tx.data ?? []) as { type: string; amount: number; date: string; description: string; installment_plan_id: string | null; source: string | null }[];
   // Saldo atual = só até hoje.
   const currentBalance = rows
     .filter((t) => t.date <= today)
@@ -675,9 +725,13 @@ export const getExportCsv: Handler = async (auth, body) => {
 export const exportAccountData: Handler = async (auth) => {
   const { db, household } = auth;
   const hid = household.id;
-  const [prof, tx, bd, gl, fb, pl, mem, ai, au] = await Promise.all([
+  const [prof, txRows, bd, gl, fb, pl, mem, ai, au] = await Promise.all([
     db.from("profiles").select("email, monthly_income").eq("id", auth.userId).single(),
-    db.from("transactions").select("id, type, description, amount, category, date, installment_plan_id, installment_number, created_at").eq("household_id", hid).order("date", { ascending: true }),
+    // v1.34.2: sem janela de datas — paginado (o teto de 1.000 do PostgREST
+    // cortaria a exportação depois do backfill).
+    fetchAllBackendRows<Record<string, unknown>>(() =>
+      db.from("transactions").select("id, type, description, amount, category, date, installment_plan_id, installment_number, created_at").eq("household_id", hid).order("date", { ascending: true })
+    ),
     db.from("budgets").select("id, category, monthly_limit, month, created_at").eq("household_id", hid).order("month", { ascending: true }),
     db.from("goals").select("id, title, target_amount, saved_amount, deadline, created_at").eq("household_id", hid).order("created_at"),
     db.from("fixed_bills").select("id, name, amount, due_day, category, is_active, last_paid_month, created_at").eq("household_id", hid).order("name"),
@@ -690,7 +744,7 @@ export const exportAccountData: Handler = async (auth) => {
     db.from("ai_usage").select("created_at, source, model, tokens_in, tokens_out, cost_usd").eq("user_id", auth.userId).order("created_at", { ascending: true }),
     db.from("audit_logs").select("tool, entity_type, entity_id, status, error, created_at").eq("user_id", auth.userId).order("created_at", { ascending: false }).limit(1000),
   ]);
-  const err = tx.error ?? bd.error ?? gl.error ?? fb.error ?? pl.error ?? mem.error ?? ai.error ?? au.error;
+  const err = bd.error ?? gl.error ?? fb.error ?? pl.error ?? mem.error ?? ai.error ?? au.error;
   if (err) throw new Error(err.message);
   // Convites SEM o token_hash (o hash nunca sai do banco). A política
   // RLS de convites é só do dono (household_invites_owner_all): um
@@ -704,7 +758,7 @@ export const exportAccountData: Handler = async (auth) => {
   const doc = buildAccountExport({
     profile,
     household: { id: household.id, name: household.name, role: household.role, can_add: household.can_add },
-    transactions: ((tx.data ?? []) as Record<string, unknown>[]),
+    transactions: (txRows as Record<string, unknown>[]),
     budgets: ((bd.data ?? []) as Record<string, unknown>[]),
     goals: ((gl.data ?? []) as Record<string, unknown>[]),
     fixedBills: ((fb.data ?? []) as Record<string, unknown>[]),
@@ -1751,16 +1805,21 @@ export const importTransactions: Handler = async (auth, body) => {
   const dates = input.transactions.map((t) => t.date);
   const minDate = dates.reduce((a, b) => (a < b ? a : b));
   const maxDate = dates.reduce((a, b) => (a > b ? a : b));
-  const { data: existing, error } = await auth.db
-    .from("transactions")
-    .select("date,amount,description")
-    .eq("household_id", auth.household.id)
-    .gte("date", minDate)
-    .lte("date", maxDate);
-  if (error) throw new Error(error.message);
+  // v1.34.2: a janela é a do lote (min/max das datas importadas) e pode
+  // passar de 1.000 linhas existentes depois do backfill — paginado para
+  // o dedupe não deixar duplicata passar por corte do PostgREST.
+  const existing = await fetchAllBackendRows<{ date: string; amount: number; description: string }>(() =>
+    auth.db
+      .from("transactions")
+      .select("date,amount,description")
+      .eq("household_id", auth.household.id)
+      .gte("date", minDate)
+      .lte("date", maxDate)
+      .order("date", { ascending: true })
+  );
   const { unique, duplicates } = dedupeCandidates(
     input.transactions,
-    ((existing ?? []) as { date: string; amount: number; description: string }[]).map((e) => ({
+    (existing as { date: string; amount: number; description: string }[]).map((e) => ({
       date: e.date,
       amount: Number(e.amount),
       description: e.description,
